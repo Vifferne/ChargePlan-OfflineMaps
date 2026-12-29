@@ -71,10 +71,12 @@ jobs:
           nproc
           java -version
           python -m valhalla --help
+          command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y zstd)
+          zstd --version
       - name: Build and verify Denmark
         if: steps.due.outputs.run == 'true'
         run: python scripts/build.py
-      - name: Create manifest
+      - name: Compress and verify download files
         if: steps.due.outputs.run == 'true'
         run: |
           tag="dk-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -88,7 +90,7 @@ jobs:
           set -euo pipefail
           tag="dk-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Denmark offline data $tag" --notes "Validated Denmark map, Valhalla graph and OSM search database. See manifest.json and NOTICE.md."
-          gh release upload "$tag" dist/dk-map.pmtiles dist/dk-routing.tar dist/dk-search.sqlite dist/NOTICE.md dist/build-metrics.json dist/manifest.json
+          gh release upload "$tag" dist/publish/*
           gh release edit "$tag" --draft=false --latest
       - name: Preserve build measurements
         if: always() && steps.due.outputs.run == 'true'

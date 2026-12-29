@@ -1,6 +1,7 @@
 """Build the independent regional offline search database from OSM PBF."""
 import argparse
 import json
+from functools import lru_cache
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -14,25 +15,52 @@ ROAD_ATTR = ("maxspeed", "lanes", "turn:lanes", "oneway", "ref", "junction",
              "socket:type2", "socket:ccs", "socket:chademo", "capacity", "wheelchair")
 PLACE_KEYS = ("city", "town", "village", "hamlet", "suburb", "neighbourhood", "locality")
 SCHEMA = """
-CREATE TABLE features(
+CREATE TABLE text_groups(
+ id INTEGER PRIMARY KEY,
+ name TEXT NOT NULL, street TEXT NOT NULL, locality TEXT NOT NULL, aliases TEXT NOT NULL,
+ UNIQUE(name,street,locality,aliases));
+CREATE TABLE feature_types(
+ id INTEGER PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL,
+ UNIQUE(kind,category));
+CREATE TABLE feature_core(
  id INTEGER PRIMARY KEY,
  osm_type TEXT NOT NULL, osm_id INTEGER NOT NULL,
- kind TEXT NOT NULL, category TEXT NOT NULL, name TEXT NOT NULL,
- street TEXT NOT NULL, housenumber TEXT NOT NULL, postcode TEXT NOT NULL,
- locality TEXT NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
- aliases TEXT NOT NULL, tags_json TEXT NOT NULL,
+ type_id INTEGER NOT NULL REFERENCES feature_types(id),
+ text_id INTEGER NOT NULL REFERENCES text_groups(id),
+ housenumber TEXT NOT NULL, postcode TEXT NOT NULL,
+ lat REAL NOT NULL, lon REAL NOT NULL, tags_json TEXT NOT NULL,
  UNIQUE(osm_type,osm_id));
 CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE INDEX feature_kind ON features(kind);
-CREATE INDEX feature_address ON features(street,housenumber,postcode);
+CREATE VIEW features AS SELECT
+ f.id,f.osm_type,f.osm_id,t.kind,t.category,g.name,g.street,f.housenumber,f.postcode,
+ g.locality,f.lat,f.lon,g.aliases,f.tags_json,f.text_id
+ FROM feature_core f JOIN text_groups g ON g.id=f.text_id JOIN feature_types t ON t.id=f.type_id;
 CREATE VIRTUAL TABLE geo USING rtree(id,min_lon,max_lon,min_lat,max_lat);
 CREATE VIRTUAL TABLE search USING fts5(name,street,housenumber,postcode,locality,aliases,category,
  content='features',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
 CREATE VIRTUAL TABLE fuzzy USING fts5(name,street,locality,aliases,
- content='features',content_rowid='id',tokenize='trigram');
+ content='text_groups',content_rowid='id',tokenize='trigram');
 """
-INSERT = """INSERT OR IGNORE INTO features(osm_type,osm_id,kind,category,name,street,housenumber,
- postcode,locality,lat,lon,aliases,tags_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+INSERT = """INSERT OR IGNORE INTO feature_core(osm_type,osm_id,type_id,text_id,housenumber,
+ postcode,lat,lon,tags_json) VALUES(?,?,?,?,?,?,?,?,?)"""
+INDEXES = """
+CREATE INDEX core_type ON feature_core(type_id);
+CREATE INDEX core_address ON feature_core(text_id,housenumber,postcode);
+CREATE INDEX group_street ON text_groups(street);
+"""
+
+def get_text_id(db,name,street,locality,aliases):
+    values=(name,street,locality,aliases)
+    row=db.execute("SELECT id FROM text_groups WHERE name=? AND street=? AND locality=? AND aliases=?",values).fetchone()
+    if row:
+        return row[0]
+    return db.execute("INSERT INTO text_groups(name,street,locality,aliases) VALUES(?,?,?,?)",values).lastrowid
+
+def get_type_id(db,kind,category):
+    row=db.execute("SELECT id FROM feature_types WHERE kind=? AND category=?",(kind,category)).fetchone()
+    if row:
+        return row[0]
+    return db.execute("INSERT INTO feature_types(kind,category) VALUES(?,?)",(kind,category)).lastrowid
 
 def classify(t):
     address = bool(t.get("addr:housenumber") or t.get("addr:street") or t.get("addr:place"))
@@ -58,6 +86,8 @@ class Builder(osmium.SimpleHandler):
         self.conn = conn
         self.rows = []
         self.seen = 0
+        self.text_id = lru_cache(maxsize=131072)(lambda *x: get_text_id(self.conn,*x))
+        self.type_id = lru_cache(maxsize=10000)(lambda *x: get_type_id(self.conn,*x))
 
     def add(self, obj, typ, oid, coords):
         tags = {t.k: t.v for t in obj.tags}
@@ -72,7 +102,7 @@ class Builder(osmium.SimpleHandler):
         locality = norm(tags.get("addr:city","") or tags.get("addr:town","") or tags.get("addr:suburb","") or (name if kind[0]=="locality" else ""))
         aliases = " ".join(dict.fromkeys(norm(v) for k,v in tags.items() if k.startswith("name:") or k in ("alt_name","official_name","short_name","brand","operator","ref")))
         evidence = {k:v for k,v in tags.items() if k in ROAD_ATTR or k in CATEGORIES or k.startswith("addr:") or k in ("place","highway","enforcement","name")}
-        self.rows.append((typ,oid,*kind,name,street,norm(tags.get("addr:housenumber","")),norm(tags.get("addr:postcode","")),locality,lat,lon,aliases,json.dumps(evidence,ensure_ascii=False,separators=(",",":"))))
+        self.rows.append((typ,oid,self.type_id(*kind),self.text_id(name,street,locality,aliases),norm(tags.get("addr:housenumber","")),norm(tags.get("addr:postcode","")),lat,lon,json.dumps(evidence,ensure_ascii=False,separators=(",",":"),sort_keys=True)))
         self.seen += 1
         if len(self.rows) >= 5000:
             self.flush()
@@ -118,17 +148,30 @@ def main():
     db=sqlite3.connect(args.output)
     try:
         db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("PRAGMA cache_size=-131072")
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=OFF")
         db.executescript(SCHEMA)
         handler=Builder(db)
         handler.apply_file(str(args.pbf),locations=True,idx="flex_mem")
         handler.flush()
-        db.execute("INSERT INTO geo SELECT id,lon,lon,lat,lat FROM features")
+        db.executescript(INDEXES)
+        db.execute("INSERT INTO geo SELECT id,lon,lon,lat,lat FROM feature_core")
         db.execute("INSERT INTO search(search) VALUES('rebuild')")
         db.execute("INSERT INTO fuzzy(fuzzy) VALUES('rebuild')")
-        db.executemany("INSERT INTO metadata VALUES(?,?)",[("schema_version","1"),("source","OpenStreetMap via Geofabrik"),("license","ODbL-1.0")])
+        db.execute("INSERT INTO search(search) VALUES(\'optimize\')")
+        db.execute("INSERT INTO fuzzy(fuzzy) VALUES(\'optimize\')")
+        db.executemany("INSERT INTO metadata VALUES(?,?)",[("schema_version","2"),("source","OpenStreetMap via Geofabrik"),("license","ODbL-1.0")])
         db.commit()
+        db.execute("VACUUM")
         db.execute("PRAGMA optimize")
+        print("Unique text groups:",db.execute("SELECT COUNT(*) FROM text_groups").fetchone()[0])
+        print("Database page utilization:",db.execute("PRAGMA page_count").fetchone()[0],db.execute("PRAGMA freelist_count").fetchone()[0])
+        try:
+            print("Largest SQLite objects:",db.execute("SELECT name,SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 12").fetchall())
+        except sqlite3.OperationalError:
+            print("SQLite dbstat is not available")
         count=db.execute("SELECT COUNT(*) FROM features").fetchone()[0]
         print("Indexed features:",count)
         if count==0:
