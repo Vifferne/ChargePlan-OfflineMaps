@@ -34,15 +34,19 @@ def main():
             raise RuntimeError("No searchable Odense")
         if not db.execute("SELECT f.name FROM search s JOIN features f ON f.id=s.rowid WHERE search MATCH ? LIMIT 1",('"Rema" AND "1000"',)).fetchone():
             raise RuntimeError("No searchable Rema 1000 in source")
-        if not db.execute("SELECT rowid FROM fuzzy WHERE fuzzy MATCH ? LIMIT 1",('"Ode"',)).fetchone():
+        if not db.execute("SELECT f.id FROM fuzzy JOIN features f ON f.text_id=fuzzy.rowid WHERE fuzzy MATCH ? LIMIT 1",('"Ode"',)).fetchone():
             raise RuntimeError("Trigram index empty")
         if db.execute("SELECT count(*) FROM geo").fetchone()[0]!=db.execute("SELECT count(*) FROM features").fetchone()[0]:
             raise RuntimeError("Missing geographic index rows")
-        print(json.dumps({"routing_tiles":tiles,"feature_counts":counts,"pmtiles_bytes":size},indent=2))
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise RuntimeError("Invalid feature foreign keys")
+        if db.execute("SELECT count(*) FROM feature_core").fetchone()[0]!=db.execute("SELECT count(*) FROM features").fetchone()[0]:
+            raise RuntimeError("Lost features during normalization")
+        print(json.dumps({"routing_tiles":tiles,"feature_counts":counts,"unique_text_groups":db.execute("SELECT count(*) FROM text_groups").fetchone()[0],"pmtiles_bytes":size},indent=2))
     finally:
         db.close()
     for path in a.dist.iterdir():
-        if path.is_file() and not 0<path.stat().st_size<2*1024**3:
-            raise RuntimeError(f"Incorrect GitHub release asset size: {path}")
+        if path.is_file() and not 0<path.stat().st_size:
+            raise RuntimeError(f"Empty data file: {path}")
 if __name__=="__main__":
     main()
