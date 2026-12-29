@@ -24,64 +24,136 @@ jobs:
   retry:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 345
     permissions:
       actions: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Retry failed jobs only; keep successful job outputs
+      - name: Watch production, wait for backoff, retry failed jobs only
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import datetime as dt
-          import json, os, subprocess
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          # Never trust a workflow_run payload or run ID supplied by an outside event.
-          # Only check the latest main-branch run of these fixed production workflows.
+          import json
+          import math
+          import os
+          import subprocess
+          import time
+          
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          # Fixed trusted production workflows only; no event payload or downloaded code.
           workflows = (
               "build-germany.yml", "build-denmark.yml", "build-schleswig-holstein.yml",
               "cleanup-germany.yml", "cleanup-releases.yml",
           )
-          now = dt.datetime.now(dt.timezone.utc)
+          MAX_ATTEMPTS = 6
+          WATCH_BUDGET = 5 * 3600 + 25 * 60
+          MAX_ACTIVE_AGE = 48 * 3600
+          MAX_RETRY_AGE = 28 * 86400
+          UTC = dt.timezone.utc
+          
           def api(path, *args):
-              return subprocess.check_output(["gh", "api", path, *args], text=True)
-          def candidates():
-              for wf in workflows:
-                  data = json.loads(api(
-                      f"repos/{repo}/actions/workflows/{wf}/runs?branch=main&per_page=1"
-                  ))
-                  runs = data.get("workflow_runs", [])
-                  if not runs:
-                      print(f"{wf}: no runs")
-                      continue
-                  r = runs[0]
-                  if r.get("head_branch") != "main" or r.get("event") not in {"push", "schedule", "workflow_dispatch"}:
-                      print(f"{wf}: not a trusted production run")
-                      continue
-                  if r.get("head_repository", {}).get("full_name") != repo:
-                      print(f"{wf}: different head repository")
-                      continue
-                  if r["status"] != "completed" or r["conclusion"] not in {"failure", "timed_out", "startup_failure"}:
-                      print(f"{wf}: {r['status']}/{r['conclusion']}; no retry")
-                      continue
-                  attempt = int(r["run_attempt"])
-                  if attempt >= 6:
-                      print(f"{wf}: retry ceiling reached; next scheduled production still runs")
-                      continue
-                  age = (now - dt.datetime.fromisoformat(r["created_at"].replace("Z","+00:00"))).total_seconds()
-                  if age > 28 * 86400:
-                      print(f"{wf}: too old")
-                      continue
-                  elapsed = (now - dt.datetime.fromisoformat(r["updated_at"].replace("Z","+00:00"))).total_seconds()
-                  delay = min(60, 5 * 2 ** (attempt - 1)) * 60
-                  if elapsed < delay:
-                      print(f"{wf}: waiting {int((delay-elapsed)/60)+1} minute(s) for backoff")
-                      continue
-                  yield wf, int(r["id"]), attempt
-          for wf, run_id, attempt in candidates():
-              print(f"{wf}: retrying ONLY failed jobs in {run_id}, attempt {attempt+1}", flush=True)
-              api(f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", "--method", "POST")
+              return subprocess.check_output(["gh", "api", path, *args], text=True, timeout=90)
+          
+          def stamp(value):
+              return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+          
+          def classify(r, now):
+              if (r.get("head_branch") != "main"
+                  or r.get("event") not in {"push", "schedule", "workflow_dispatch"}
+                  or (r.get("head_repository") or {}).get("full_name") != repo):
+                  return "ignore", 0
+              age = (now - stamp(r["created_at"])).total_seconds()
+              if age > MAX_RETRY_AGE:
+                  return "old", 0
+              if r["status"] != "completed":
+                  return ("active", 60) if age < MAX_ACTIVE_AGE else ("old-active", 0)
+              if r["conclusion"] not in {"failure", "timed_out", "startup_failure"}:
+                  return "done", 0
+              attempt = int(r["run_attempt"])
+              if attempt >= MAX_ATTEMPTS:
+                  return "ceiling", 0
+              delay = min(60, 5 * 2 ** (attempt - 1)) * 60
+              elapsed = (now - stamp(r["updated_at"])).total_seconds()
+              remaining = max(0, math.ceil(delay - elapsed))
+              return ("backoff", remaining) if remaining else ("retry", 0)
+          
+          def latest(wf):
+              body = json.loads(api(
+                  f"repos/{repo}/actions/workflows/{wf}/runs?branch=main&per_page=1"
+              ))
+              runs = body.get("workflow_runs", [])
+              return runs[0] if runs else None
+          
+          def main():
+              deadline = time.monotonic() + WATCH_BUDGET
+              previous = {}
+              api_errors = {}
+              # Remember successful POSTs while GitHub updates its run state. Never
+              # immediately submit the same attempt twice, even if an API read is stale.
+              submitted = {}
+              while True:
+                  now = dt.datetime.now(UTC)
+                  outstanding = []
+                  fatal = []
+                  for wf in workflows:
+                      try:
+                          r = latest(wf)
+                          if r is None:
+                              previous.pop(wf, None)
+                              api_errors.pop(wf, None)
+                              continue
+                          state, delay = classify(r, now)
+                          attempt = int(r["run_attempt"])
+                          key = (int(r["id"]), attempt)
+                          marker = (key, state, r["status"], r.get("conclusion"))
+                          if previous.get(wf) != marker:
+                              print(f"{wf}: run {key[0]} attempt {attempt}: {state}"
+                                    + (f" ({delay}s)" if state == "backoff" else ""), flush=True)
+                              previous[wf] = marker
+                          if state == "retry":
+                              last_post = submitted.get(key)
+                              if last_post is not None and time.monotonic() - last_post < 180:
+                                  outstanding.append(30)
+                              else:
+                                  print(f"{wf}: re-running ONLY failed jobs in {key[0]} "
+                                        f"(attempt {attempt+1})", flush=True)
+                                  # GitHub rejects re-runs of pending/in-progress runs.
+                                  # If this POST fails, the next poll reads fresh state.
+                                  api(f"repos/{repo}/actions/runs/{key[0]}/rerun-failed-jobs",
+                                      "--method", "POST")
+                                  submitted[key] = time.monotonic()
+                                  outstanding.append(30)
+                          elif state in {"active", "backoff"}:
+                              outstanding.append(min(60, max(1, delay)))
+                          api_errors.pop(wf, None)
+                      except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                              ValueError, KeyError) as exc:
+                          count = api_errors.get(wf, 0) + 1
+                          api_errors[wf] = count
+                          print(f"{wf}: API error {count}/5: {exc}", flush=True)
+                          if count >= 5:
+                              fatal.append(wf)
+                          else:
+                              outstanding.append(60)
+                  if fatal:
+                      raise RuntimeError("Repeated GitHub API failure: " + ", ".join(fatal))
+                  if not outstanding:
+                      print("No active or retryable production runs.", flush=True)
+                      return
+                  if time.monotonic() >= deadline:
+                      # workflow_dispatch is explicitly allowed with GITHUB_TOKEN.
+                      # Continue the bounded watchdog without depending on cron.
+                      print("Watch budget reached; scheduling a continuation.", flush=True)
+                      api(f"repos/{repo}/actions/workflows/retry-offline.yml/dispatches",
+                          "--method", "POST", "-f", "ref=main")
+                      return
+                  # The key change: do not EXIT when the backoff is pending. Recheck
+                  # while this job is still running, and keep watching retry results.
+                  time.sleep(max(1, min(min(outstanding), deadline-time.monotonic())))
+          
+          if __name__ == "__main__":
+              main()
           PY
