@@ -1,0 +1,19 @@
+{
+  "de-bw":{"name":"Baden-Württemberg","slug":"baden-wuerttemberg","bounds":[7.4,47.45,10.6,49.85],"city":"Stuttgart","route":[[48.7758,9.1829],[49.0069,8.4037]]},
+  "de-by":{"name":"Bayern","slug":"bayern","bounds":[8.9,47.2,13.95,50.65],"city":"München","route":[[48.1374,11.5755],[48.3705,10.8978]]},
+  "de-be":{"name":"Berlin","slug":"berlin","bounds":[13.05,52.3,13.8,52.72],"city":"Berlin","route":[[52.5200,13.4050],[52.5359,13.1990]],"map_search_covered_by":"de-bb"},
+  "de-bb":{"name":"Brandenburg","slug":"brandenburg","bounds":[11.25,51.25,14.9,53.65],"city":"Potsdam","route":[[52.3906,13.0645],[52.4125,12.5316]]},
+  "de-hb":{"name":"Bremen","slug":"bremen","bounds":[8.45,52.95,9.0,53.65],"city":"Bremen","route":[[53.0793,8.8017],[53.1737,8.6200]],"map_search_covered_by":"de-ni"},
+  "de-hh":{"name":"Hamburg","slug":"hamburg","bounds":[8.35,53.38,10.4,54.05],"city":"Hamburg","route":[[53.5511,9.9937],[53.4888,10.2120]]},
+  "de-he":{"name":"Hessen","slug":"hessen","bounds":[7.75,49.35,10.3,51.7],"city":"Frankfurt","route":[[50.1109,8.6821],[50.0782,8.2398]]},
+  "de-mv":{"name":"Mecklenburg-Vorpommern","slug":"mecklenburg-vorpommern","bounds":[10.55,53.0,14.65,54.75],"city":"Rostock","route":[[54.0924,12.0991],[53.6294,11.4132]]},
+  "de-ni":{"name":"Niedersachsen","slug":"niedersachsen","bounds":[6.55,51.25,11.65,54.0],"city":"Hannover","route":[[52.3759,9.7320],[52.2689,10.5268]]},
+  "de-nw":{"name":"Nordrhein-Westfalen","slug":"nordrhein-westfalen","bounds":[5.8,50.25,9.6,52.6],"city":"Düsseldorf","route":[[51.2277,6.7735],[50.9375,6.9603]]},
+  "de-rp":{"name":"Rheinland-Pfalz","slug":"rheinland-pfalz","bounds":[6.05,48.95,8.7,51.0],"city":"Mainz","route":[[49.9929,8.2473],[50.3569,7.5889]]},
+  "de-sl":{"name":"Saarland","slug":"saarland","bounds":[6.25,49.05,7.45,49.7],"city":"Saarbrücken","route":[[49.2402,6.9969],[49.3457,7.1799]]},
+  "de-sn":{"name":"Sachsen","slug":"sachsen","bounds":[11.8,50.15,15.1,51.75],"city":"Dresden","route":[[51.0504,13.7373],[51.3397,12.3731]]},
+  "de-st":{"name":"Sachsen-Anhalt","slug":"sachsen-anhalt","bounds":[10.5,50.9,13.25,53.15],"city":"Magdeburg","route":[[52.1205,11.6276],[51.4825,11.9698]]},
+  "de-sh":{"name":"Schleswig-Holstein","slug":"schleswig-holstein","bounds":[7.8,53.35,11.4,55.15],"city":"Flensburg","route":[[54.7819,9.4368],[54.3233,10.1394]]},
+  "de-th":{"name":"Thüringen","slug":"thueringen","bounds":[9.85,50.15,12.75,51.7],"city":"Erfurt","route":[[50.9848,11.0299],[50.9271,11.5892]]},
+  "dk":{"name":"Danmark","slug":"denmark","bounds":[7.7,54.4,15.4,58.0],"city":"Odense","route":[[55.4000,10.3900],[55.4973,9.7442]]}
+}
