@@ -1,0 +1,87 @@
+name: Automatically retry failed offline jobs
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/retry-offline.yml'
+  workflow_run:
+    workflows:
+      - Build all Germany offline regions
+      - Build Denmark offline package
+      - Build Schleswig-Holstein offline package and compatible routing
+      - Clean superseded Germany offline releases
+      - Clean superseded offline releases
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions: {}
+concurrency:
+  group: retry-offline-jobs
+  cancel-in-progress: false
+jobs:
+  retry:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Retry failed jobs only; keep successful job outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime as dt
+          import json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          # Never trust a workflow_run payload or run ID supplied by an outside event.
+          # Only check the latest main-branch run of these fixed production workflows.
+          workflows = (
+              "build-germany.yml", "build-denmark.yml", "build-schleswig-holstein.yml",
+              "cleanup-germany.yml", "cleanup-releases.yml",
+          )
+          now = dt.datetime.now(dt.timezone.utc)
+          def api(path, *args):
+              return subprocess.check_output(["gh", "api", path, *args], text=True)
+          def candidates():
+              for wf in workflows:
+                  data = json.loads(api(
+                      f"repos/{repo}/actions/workflows/{wf}/runs?branch=main&per_page=1"
+                  ))
+                  runs = data.get("workflow_runs", [])
+                  if not runs:
+                      print(f"{wf}: no runs")
+                      continue
+                  r = runs[0]
+                  if r.get("head_branch") != "main" or r.get("event") not in {"push", "schedule", "workflow_dispatch"}:
+                      print(f"{wf}: not a trusted production run")
+                      continue
+                  if r.get("head_repository", {}).get("full_name") != repo:
+                      print(f"{wf}: different head repository")
+                      continue
+                  if r["status"] != "completed" or r["conclusion"] not in {"failure", "timed_out", "startup_failure"}:
+                      print(f"{wf}: {r['status']}/{r['conclusion']}; no retry")
+                      continue
+                  attempt = int(r["run_attempt"])
+                  if attempt >= 6:
+                      print(f"{wf}: retry ceiling reached; next scheduled production still runs")
+                      continue
+                  age = (now - dt.datetime.fromisoformat(r["created_at"].replace("Z","+00:00"))).total_seconds()
+                  if age > 28 * 86400:
+                      print(f"{wf}: too old")
+                      continue
+                  elapsed = (now - dt.datetime.fromisoformat(r["updated_at"].replace("Z","+00:00"))).total_seconds()
+                  delay = min(60, 5 * 2 ** (attempt - 1)) * 60
+                  if elapsed < delay:
+                      print(f"{wf}: waiting {int((delay-elapsed)/60)+1} minute(s) for backoff")
+                      continue
+                  yield wf, int(r["id"]), attempt
+          for wf, run_id, attempt in candidates():
+              print(f"{wf}: retrying ONLY failed jobs in {run_id}, attempt {attempt+1}", flush=True)
+              api(f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", "--method", "POST")
+          PY
