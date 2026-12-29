@@ -1,0 +1,171 @@
+name: Clean superseded offline releases
+on:
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_run:
+    workflows:
+      - Build Denmark offline package
+      - Build Schleswig-Holstein offline package and compatible routing
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cleanup-releases.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview only (do not delete releases)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: offline-release-retention
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify replacements and prune releases after 24 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PYCODE'
+          """Conservative retention of verified automated releases; 24 hours grace."""
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import re
+          import subprocess
+
+          GRACE=timedelta(hours=24)
+          FAMILIES={
+              "dk": re.compile(r"dk-(\d+)-(\d+)\Z"),
+              "de-sh": re.compile(r"eu-de-sh-(\d+)-(\d+)\Z"),
+              "dk-routing": re.compile(r"routing-dk-(\d+)-(\d+)\Z"),
+          }
+          REQUIRED={"dk":{"map","search","routing"},"de-sh":{"map","search","routing"},"dk-routing":{"routing"}}
+
+          def date(s):
+              return datetime.fromisoformat(s.replace("Z","+00:00"))
+
+          def family(release):
+              # Never touch manually published, unrelated, draft or prerelease records.
+              if release.get("draft") or release.get("prerelease") or not release.get("published_at"):
+                  return None
+              if release.get("author",{}).get("login")!="github-actions[bot]":
+                  return None
+              for key,pattern in FAMILIES.items():
+                  match=pattern.fullmatch(release["tag_name"])
+                  if match:
+                      return key,tuple(map(int,match.groups()))
+              return None
+
+          def manifest_ok(r,m,kind):
+              if m.get("version")!=r["tag_name"] or m.get("schema_version") not in (1,2):
+                  return False
+              if m.get("region",{}).get("id") != ("de-sh" if kind=="de-sh" else "dk"):
+                  return False
+              assets={a["name"]:a for a in r.get("assets",[]) if a.get("state")=="uploaded" and a.get("size",0)>0}
+              files=m.get("files",[])
+              if "manifest.json" not in assets or not isinstance(files,list):
+                  return False
+              roles={f.get("role") for f in files}
+              if not REQUIRED[kind]<=roles:
+                  return False
+              for f in files:
+                  a=assets.get(f.get("filename"))
+                  digest=f.get("sha256","")
+                  if not a or a["size"]!=f.get("bytes") or not re.fullmatch(r"[a-f0-9]{64}",digest):
+                      return False
+                  # Asset digest is provided by GitHub; do not accept a mismatched digest.
+                  if a.get("digest")!="sha256:"+digest:
+                      return False
+              return True
+
+          def gh(*args):
+              return subprocess.check_output(["gh",*args],text=True)
+
+          def get_manifest(r,repo):
+              try:
+                  # Only the small manifest is fetched, not the map files.
+                  m=json.loads(gh("release","download",r["tag_name"],"--repo",repo,"--pattern","manifest.json","--output","-"))
+                  return m
+              except (subprocess.CalledProcessError,ValueError):
+                  print("Cannot read replacement manifest:",r["tag_name"],flush=True)
+                  return None
+
+          def plan(releases,latest,now,read_manifest,repo):
+              groups={k:{} for k in FAMILIES}
+              for release in releases:
+                  f=family(release)
+                  if f:
+                      kind,suffix=f
+                      groups[kind][suffix]=release
+              delete=[]
+              def checked(r,k):
+                  m=read_manifest(r)
+                  if m and manifest_ok(r,m,k): return m
+                  print("Not verified; retain all older releases for",r["tag_name"],flush=True)
+                  return None
+              # Denmark standalone: verify the newest published release only. A newer
+              # incomplete release must not make an older usable one disappear.
+              if groups["dk"]:
+                  key=max(groups["dk"])
+                  newest=groups["dk"][key]
+                  if checked(newest,"dk") and now-date(newest["published_at"])>=GRACE:
+                      for k,old in groups["dk"].items():
+                          if k<key and old["tag_name"]!=latest and date(old["published_at"])<date(newest["published_at"]):
+                              delete.append(old["tag_name"])
+                  else:
+                      print("Denmark: retain during grace period or pending validation",flush=True)
+              # Compatible route graph releases: keep the newest matched pair, never
+              # prune one side while the other side is unverified or unpublished.
+              sh=groups["de-sh"]; dk=groups["dk-routing"]
+              if sh and dk:
+                  newest=max(set(sh)|set(dk))
+                  if newest in sh and newest in dk:
+                      a,b=sh[newest],dk[newest]
+                      ma,mb=checked(a,"de-sh"),checked(b,"dk-routing")
+                      if ma and mb:
+                          base="https://github.com/"+repo+"/releases/download/"
+                          valid=bool(re.fullmatch(r"[a-f0-9]{64}",ma.get("graph_id",""))) and ma["graph_id"]==mb.get("graph_id")
+                          valid=valid and ma.get("routing_coverage",{}).get("companion_manifest")==base+b["tag_name"]+"/manifest.json"
+                          valid=valid and mb.get("routing_coverage",{}).get("companion_manifest")==base+a["tag_name"]+"/manifest.json"
+                          published=max(date(a["published_at"]),date(b["published_at"]))
+                          if valid and now-published>=GRACE:
+                              for group in (sh,dk):
+                                  for k,old in group.items():
+                                      if k<newest and old["tag_name"]!=latest and date(old["published_at"])<published:
+                                          delete.append(old["tag_name"])
+                          else:
+                              print("Compatible routing pair: retain during grace period or pending validation",flush=True)
+                  else:
+                      print("Newest compatibility pair incomplete; preserve all previous graph releases",flush=True)
+              return sorted(set(delete))
+
+          def main():
+              repo=os.environ["GITHUB_REPOSITORY"]
+              # Pagination, even when the number of regions grows.
+              pages=json.loads(gh("api","--paginate","--slurp",f"repos/{repo}/releases?per_page=100"))
+              releases=[r for page in pages for r in page]
+              latest=json.loads(gh("api",f"repos/{repo}/releases/latest"))["tag_name"]
+              targets=plan(releases,latest,datetime.now(timezone.utc),lambda r:get_manifest(r,repo),repo)
+              dry=os.environ.get("DRY_RUN","true").lower()!="false"
+              print("Dry run:",dry,"Old releases selected:",json.dumps(targets),flush=True)
+              if not dry:
+                  for tag in targets:
+                      # Release asset deletion only; preserve Git tags and source commits.
+                      subprocess.run(["gh","release","delete",tag,"--repo",repo,"--yes"],check=True)
+                      print("Removed superseded release",tag,flush=True)
+          if __name__=="__main__":
+              main()
+          PYCODE
