@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/build-schleswig-holstein.yml'
       - 'regional/**'
       - 'requirements.txt'
       - 'NOTICE.md'
@@ -41,6 +40,9 @@ jobs:
           from datetime import datetime, timezone, timedelta
           with open(os.path.join(os.environ["RUNNER_TEMP"],"releases.json")) as f:
               releases=json.load(f)
+          if any(r["tag_name"].startswith("de-all-") and not r["draft"] and not r["prerelease"] and r["published_at"] for r in releases):
+              print("run=false")
+              raise SystemExit(0)
           dates=[datetime.fromisoformat(r["published_at"].replace("Z","+00:00"))
                  for r in releases if r["tag_name"].startswith("eu-de-sh-") and not r["draft"] and not r["prerelease"] and r["published_at"]]
           due=not dates or datetime.now(timezone.utc)-max(dates)>=timedelta(days=14)
@@ -111,4 +113,5 @@ jobs:
           path: dist/build-metrics.json
           if-no-files-found: warn
           retention-days: 7
+
 

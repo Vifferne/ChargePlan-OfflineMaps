@@ -1,0 +1,121 @@
+name: Build all Germany offline regions
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'germany/build_de.py'
+      - 'germany/regions.json'
+      - '.github/workflows/build-germany.yml'
+  schedule:
+    - cron: '17 3 * * *'
+concurrency:
+  group: germany-offline-generation
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      due: ${{ steps.plan.outputs.due }}
+      generation: ${{ steps.plan.outputs.generation }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Plan generation and draft releases
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python germany/build_de.py prepare
+  map_search:
+    needs: prepare
+    if: needs.prepare.outputs.due == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        region: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: write
+    env:
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: -r requirements.txt
+          df -h .
+          free -h
+      - name: Build, compress and verify state
+        run: python germany/build_de.py state "${{ matrix.region }}"
+  routing:
+    needs: prepare
+    if: needs.prepare.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    env:
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: -r requirements.txt shapely==2.1.2
+          df -h .
+          free -h
+          if [ "$(df -PB1 . | awk 'NR==2 {print $4}')" -gt 64424509440 ]; then
+            sudo fallocate -l 12G /mnt/chargeplan-swap && sudo chmod 600 /mnt/chargeplan-swap && sudo mkswap /mnt/chargeplan-swap && sudo swapon /mnt/chargeplan-swap || echo 'Extra swap unavailable; using runner defaults'
+          fi
+          free -h
+      - name: Build and verify compatible Germany and Denmark graph
+        run: python germany/build_de.py routing
+  publish:
+    needs: [prepare, map_search, routing]
+    if: needs.prepare.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify all data and publish complete generation
+        run: python germany/build_de.py publish
