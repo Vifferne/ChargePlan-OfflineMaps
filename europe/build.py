@@ -111,6 +111,75 @@ def checked_json(tag, name):
     d.verified_asset(d.release_by_tag(tag),{'filename':name,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
     return json.loads(raw)
 
+# Verified administrative coverage, not Geofabrik macro-region counts.
+# GeoBoundaries gbOpen metadata points to versioned, licensed geometry files.
+ADMIN = {
+    'it': ('ITA','ADM2',20,'Creative Commons Attribution 3.0 License'),
+    'es': ('ESP','ADM1',19,'Creative Commons Attribution 4.0 International (CC BY 4.0)'),
+    'pt': ('PRT','ADM1',20,'Open Data Commons Open Database License 1.0'),
+    'pl': ('POL','ADM1',16,'Open Data Commons Open Database License 1.0'),
+    'fr': ('FRA','ADM1',13,'Etalab Open License 2.0'),
+}
+
+def official_regions(c,national,features,country_id):
+    import unicodedata
+    from shapely.geometry import shape, mapping, MultiPoint
+    from shapely.ops import unary_union, voronoi_diagram
+    iso,level,count,license_name=ADMIN[c]
+    api='https://www.geoboundaries.org/api/current/gbOpen/'+iso+'/'+level+'/'
+    with tempfile.TemporaryDirectory() as td:
+        mpath=Path(td)/'metadata.json'; d.download(api,mpath); meta=json.loads(mpath.read_text())
+        if (meta.get('boundaryISO'),meta.get('boundaryType'),int(meta.get('admUnitCount',0)),meta.get('boundaryLicense'))!=(iso,level,count,license_name):
+            raise RuntimeError('Administrative boundary count or license changed: '+c)
+        u=meta['simplifiedGeometryGeoJSON']; parsed=urlparse(u)
+        if parsed.scheme!='https' or parsed.netloc!='www.geoboundaries.org' or '/gbOpen/'+iso+'/'+level+'/' not in parsed.path or not parsed.path.endswith('.geojson'):
+            raise RuntimeError('Unexpected boundary data source '+u)
+        p=Path(td)/'boundaries.geojson'; d.download(u,p); boundary_sha=d.sha(p); rows=json.loads(p.read_text())['features']
+    if len(rows)!=count: raise RuntimeError('Incomplete administrative geometry '+c)
+    attribution={'provider':'geoBoundaries gbOpen','source':meta['boundarySource'],'source_url':meta['boundarySourceURL'],'license':meta['boundaryLicense'],'license_url':meta.get('licenseSource'),'boundary_id':meta['boundaryID'],'year':meta['boundaryYearRepresented'],'download_url':u,'sha256':boundary_sha,'transformation':'Buffered administrative polygons; remaining national extract coverage assigned to nearest regional representative cell.'}
+    country_poly=shape(national['geometry']).buffer(0)
+    official={}; names={}
+    for f in rows:
+        name=f['properties'].get('shapeName')
+        if not isinstance(name,str) or not name.strip(): raise RuntimeError('Missing administrative region name '+c)
+        slug=re.sub('[^a-z0-9]+','-',unicodedata.normalize('NFKD',name).encode('ascii','ignore').decode().lower()).strip('-')
+        rid=c+'-'+slug; geom=shape(f['geometry']).buffer(0)
+        if rid in official or not slug or geom.is_empty or not geom.is_valid: raise RuntimeError('Invalid or duplicate administrative region '+name)
+        if geom.difference(country_poly.buffer(.035)).area>geom.area*.02: raise RuntimeError('National extract does not cover administrative region '+name)
+        official[rid]=geom; names[rid]=name
+    # Small overlap makes local searches and map rendering stable at borders.
+    buffered={rid:poly.buffer(.015) for rid,poly in official.items()}
+    union=unary_union(list(buffered.values()))
+    remaining=country_poly.difference(union)
+    points={rid:g.representative_point() for rid,g in official.items()}
+    cells=voronoi_diagram(MultiPoint(list(points.values())),envelope=country_poly.envelope.buffer(1))
+    effective=dict(buffered)
+    for cell in cells.geoms:
+        match=[rid for rid,pt in points.items() if cell.covers(pt)]
+        if len(match)!=1: raise RuntimeError('Unambiguous regional coverage cell required')
+        rid=match[0]; effective[rid]=effective[rid].union(remaining.intersection(cell)).buffer(0)
+    if country_poly.difference(unary_union(list(effective.values())).buffer(.00001)).area>max(1e-8,country_poly.area*1e-7):
+        raise RuntimeError('National map coverage gap: '+c)
+    # Prefer a smaller official Geofabrik source only if it covers the entire
+    # requested extraction polygon; otherwise use the complete national PBF.
+    candidates=[]
+    for f in features:
+        prop=f['properties']; url=prop.get('urls',{}).get('pbf')
+        if prop.get('parent')!=country_id or not url: continue
+        try: source=valid_source(url)
+        except RuntimeError: continue
+        geom=shape(f['geometry']).buffer(0)
+        if not geom.is_empty: candidates.append((geom.area,geom,source))
+    regions={}
+    for rid,geom in effective.items():
+        source=national['source']
+        for _,child,u in sorted(candidates,key=lambda x:x[0]):
+            if child.covers(geom): source=u; break
+        regions[rid]={'id':rid,'country':c,'name':names[rid],'source':source,'bounds':list(official[rid].bounds),'geometry':mapping(geom),'admin_geometry':mapping(official[rid]),'city':None,'route':None,'extract':True,'boundary_attribution':attribution}
+    national['boundary_attribution']=attribution
+    print('Verified administrative registry',c,len(regions),', '.join(sorted(names.values())),flush=True)
+    return national,regions
+
 def country_regions(c, features):
     from shapely.geometry import shape
     cfg = COUNTRY[c]
@@ -133,23 +202,8 @@ def country_regions(c, features):
         return {'id':rid,'country':c,'name':p.get('name',rid),'source':u,'bounds':list(geom.bounds),'geometry':f['geometry'],'city':city,'route':route}
     national = make(country,c,cfg['city'],cfg['route'])
     if not cfg['split']: return national,{c:national}
-    # Use official direct child extracts. Do not silently substitute a whole
-    # country when regional data is requested or accept an incomplete union.
-    children = [f for f in features if f['properties'].get('parent') == fid(country) and f['properties'].get('urls',{}).get('pbf')]
-    regions={}
-    from shapely.ops import unary_union
-    for f in children:
-        g=shape(f['geometry']).buffer(0)
-        if g.is_empty or not g.intersects(poly): continue
-        slug=urlparse(f['properties']['urls']['pbf']).path.rsplit('/',1)[1].removesuffix('-latest.osm.pbf')
-        if not re.fullmatch('[a-z0-9-]+',slug): raise RuntimeError('Invalid extract identifier '+slug)
-        rid=c+'-'+slug
-        regions[rid]=make(f,rid)
-    if len(regions)<2: raise RuntimeError('REGIONAL_CONFIGURATION_REQUIRED: '+c+' has no complete verified subdivision set')
-    union=unary_union([shape(r['geometry']).buffer(0) for r in regions.values()])
-    if poly.difference(union.buffer(.015)).area>poly.area*.005:
-        raise RuntimeError('Subdivision coverage incomplete: '+c)
-    return national,regions
+    return official_regions(c,national,features,fid(country))
+
 
 def create_draft(tag, title):
     existing=[r for r in d.releases() if r['tag_name']==tag]
@@ -167,7 +221,7 @@ def verify_marker(r,c):
     m=checked_json(r['tag_name'],'manifest.json')
     if m.get('region',{}).get('id')!=c or m.get('version')!=r['tag_name'] or m.get('package_type')!='aggregate' or not m.get('graph_id') or not m.get('files'):
         raise RuntimeError('Invalid complete marker '+r['tag_name'])
-    if COUNTRY[c]['split'] and len(m.get('regions',[]))<2: raise RuntimeError('Missing subdivision manifests '+c)
+    if COUNTRY[c]['split'] and len(m.get('regions',[]))!=ADMIN[c][2]: raise RuntimeError('Wrong administrative subdivision count '+c)
     hosts={r['tag_name']:d.release_by_tag(r['tag_name'])}
     for item in m['files']:
         t=item['url'].split('/releases/download/',1)[1].split('/',1)[0]
@@ -275,6 +329,21 @@ def maps(c,gen,rid):
         except RuntimeError:
             if not r['draft']: raise
     d.search_check=generic_search
+    cfg=plan['regions'][rid]
+    if cfg.get('extract'):
+        original_download=d.download; original_write=d.write; provenance={}
+        def extract_download(u,p):
+            if u!=cfg['source'] or p.name!=rid+'.osm.pbf': return original_download(u,p)
+            parent=p.with_name('parent.osm.pbf'); original_download(u,parent)
+            stamp=d.snapshot(parent); provenance.update(parent_sha256=d.sha(parent),parent_url=u,replication_timestamp=stamp,boundary_attribution=cfg['boundary_attribution'])
+            poly=p.with_name('extract.geojson'); original_write(poly,{'type':'Feature','properties':{},'geometry':cfg['geometry']})
+            d.run('osmium','extract','--polygon',poly,'--strategy=smart','-S','types=multipolygon','--output-header=osmosis_replication_timestamp='+stamp,'-o',p,parent)
+            if not p.exists() or p.stat().st_size==0 or d.snapshot(p)!=stamp: raise RuntimeError('Regional extraction timestamp/coverage invalid '+rid)
+            parent.unlink(); poly.unlink()
+        def write_component(path,obj):
+            if path.name=='map-search.json': obj['source'].update(provenance)
+            original_write(path,obj)
+        d.download=extract_download; d.write=write_component
     d.build_state(rid)
 
 def sample_route(tiles,poly,label):
@@ -292,7 +361,7 @@ def sample_route(tiles,poly,label):
     for a in points[:24]:
         for b in sorted(points,key=lambda b:abs(d.distance(a,b)-30))[:4]:
             straight=d.distance(a,b)
-            if not 3<straight<120: continue
+            if not .8<straight<120: continue
             try:
                 reply=actor.route({'locations':[{'lat':lat,'lon':lon,'type':'break','radius':5000,'search_cutoff':8000} for lat,lon in (a,b)],'costing':'auto','units':'kilometers'})
                 if isinstance(reply,str): reply=json.loads(reply)
@@ -341,7 +410,7 @@ def routing(c,gen):
             if rid not in members: continue
             for p in files:
                 dest=local/p.relative_to(tiles); dest.parent.mkdir(parents=True,exist_ok=True); os.link(p,dest)
-        report['single_region'][rid]=d.route_test(local,[(cfg['name'],cfg['route'])]) if cfg.get('route') else sample_route(local,polys[rid],cfg['name'])
+        report['single_region'][rid]=d.route_test(local,[(cfg['name'],cfg['route'])]) if cfg.get('route') else sample_route(local,shape(cfg['admin_geometry']).buffer(0) if cfg.get('admin_geometry') else polys[rid],cfg['name'])
         shutil.rmtree(local)
     folder=d.DIST/'publish'; folder.mkdir()
     index=d.create_chunks(tiles,groups,hashes,membership,graph,folder,t)
@@ -358,6 +427,7 @@ def upload_manifest(t,folder,m):
 
 def publish(c,gen):
     plan=configure(c,gen); t=d.tag('all'); r=d.release_by_tag(t)
+    if COUNTRY[c]['split'] and len(plan['regions'])!=ADMIN[c][2]: raise RuntimeError('Wrong administrative region count')
     idx=checked_json(t,'routing-index.json'); report=checked_json(t,'validation.json')
     if set(idx['regions'])!=set(d.REGIONS) or set(report['single_region'])!=set(d.REGIONS) or report['graph_id']!=idx['graph_id']: raise RuntimeError('Incomplete routing validation')
     parts={p['filename']:p for p in idx['parts']}
@@ -369,7 +439,7 @@ def publish(c,gen):
         a=d.asset_record(p,t,'metadata','json'); d.verified_asset(r,a); assets[n]=a
     allfiles={}; entries=[]
     def base(rid,cfg,tag,files):
-        return {'schema_version':3,'region':{'id':rid,'name':cfg['name'],'country_code':c.upper(),'bounds':cfg['bounds']},'version':tag,'generation':gen,'graph_id':idx['graph_id'],'built_at':plan['created_at'],'routing_source':idx['source'],'routing_coverage':{'compatible_regions':sorted(idx['regions']),'graph':'coordinated-shared-chunks','aggregate_manifest':d.url(t,'manifest.json'),'index':assets['routing-index.json']},'files':files,'download_bytes':sum(f['bytes'] for f in files),'installed_bytes':sum(f['installed_bytes'] for f in files),'attribution':d.ATTRIBUTION}
+        return {'schema_version':3,'region':{'id':rid,'name':cfg['name'],'country_code':c.upper(),'bounds':cfg['bounds']},'version':tag,'generation':gen,'graph_id':idx['graph_id'],'built_at':plan['created_at'],'routing_source':idx['source'],'routing_coverage':{'compatible_regions':sorted(idx['regions']),'graph':'coordinated-shared-chunks','aggregate_manifest':d.url(t,'manifest.json'),'index':assets['routing-index.json']},'files':files,'download_bytes':sum(f['bytes'] for f in files),'installed_bytes':sum(f['installed_bytes'] for f in files),'attribution':d.ATTRIBUTION,'boundary_attribution':cfg.get('boundary_attribution')}
     for rid,cfg in sorted(plan['regions'].items()):
         rt=d.tag(rid); rr=d.release_by_tag(rt); meta=checked_json(rt,'map-search.json')
         if meta['region']!=rid or meta['generation']!=gen or {f['role'] for f in meta['files']}!={'map','search'}: raise RuntimeError('Invalid map/search '+rid)
@@ -389,9 +459,24 @@ def publish(c,gen):
     checked_json(t,'manifest.json')
     print('COMPLETE',c,gen,m['download_bytes'],m['installed_bytes'],flush=True)
 
+def preflight():
+    with tempfile.TemporaryDirectory() as td:
+        p=Path(td)/'index.json'; d.download(INDEX,p); features=json.loads(p.read_text())['features']
+    failures=[]
+    for c in ORDER:
+        try:
+            national,regions=country_regions(c,features)
+            expected=ADMIN[c][2] if c in ADMIN else 1
+            if len(regions)!=expected: raise RuntimeError('Incorrect region count')
+            print('PREFLIGHT OK',c,len(regions),national['source'],flush=True)
+        except Exception as err:
+            failures.append(c+': '+str(err)); print('PREFLIGHT FAILED',failures[-1],flush=True)
+    if failures: raise RuntimeError('Regional registry checks failed: '+'; '.join(failures))
+
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['prepare','map','routing','publish']); p.add_argument('country',nargs='?'); p.add_argument('generation',nargs='?'); p.add_argument('region',nargs='?'); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['prepare','map','routing','publish','preflight']); p.add_argument('country',nargs='?'); p.add_argument('generation',nargs='?'); p.add_argument('region',nargs='?'); a=p.parse_args()
     if a.mode=='prepare': prepare()
+    elif a.mode=='preflight': preflight()
     else:
         if a.country not in COUNTRY or not re.fullmatch(r'\d+-\d+',a.generation or ''): raise RuntimeError('Invalid production identity')
         if a.mode=='map': maps(a.country,a.generation,a.region)
