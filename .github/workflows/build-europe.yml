@@ -1,0 +1,146 @@
+name: Build European offline countries
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'europe/**'
+      - '.github/workflows/build-europe.yml'
+permissions:
+  contents: read
+concurrency:
+  group: europe-offline-production
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      due: ${{ steps.plan.outputs.due }}
+      country: ${{ steps.plan.outputs.country }}
+      generation: ${{ steps.plan.outputs.generation }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate producer and queue invariants
+        run: |
+          python -m pip install --only-binary=:all: shapely==2.1.2
+          python -m py_compile europe/build.py germany/build_de.py
+          python - <<'PY'
+          import sys, datetime as dt
+          sys.path.insert(0,'europe')
+          import build as b
+          now=dt.datetime.now(dt.timezone.utc)
+          assert b.ORDER==['at','it','no','se','fi','es','pt','nl','be','lu','pl','fr']
+          assert b.choose({},now)=='at'
+          assert b.choose({'at':{'published_at':now.isoformat()}},now)=='it'
+          all_done={c:{'published_at':now.isoformat()} for c in b.ORDER}
+          assert b.choose(all_done,now) is None
+          all_done['at']['published_at']=(now-dt.timedelta(days=15)).isoformat()
+          assert b.choose(all_done,now)=='at'
+          assert b.region_tag('at','at','42-1')==b.marker('at','42-1')
+          assert b.region_tag('it','it-lazio','42-1')=='eu-it-lazio-42-1'
+          print('Queue invariant checks passed')
+          PY
+      - name: Select next verified generation
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python europe/build.py prepare
+  map_search:
+    needs: prepare
+    if: needs.prepare.outputs.due == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        region: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: write
+    env:
+      COUNTRY: ${{ needs.prepare.outputs.country }}
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      REGION: ${{ matrix.region }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install pinned production tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: -r requirements.txt
+          df -h .
+          free -h
+      - name: Build or reuse verified independent region
+        run: python europe/build.py map "$COUNTRY" "$GENERATION" "$REGION"
+  routing:
+    needs: prepare
+    if: needs.prepare.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    env:
+      COUNTRY: ${{ needs.prepare.outputs.country }}
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install production tools and inspect runner capacity
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: -r requirements.txt shapely==2.1.2
+          df -h .
+          free -h
+          if [ "$(df -PB1 . | awk 'NR==2 {print $4}')" -gt 64424509440 ]; then
+            sudo fallocate -l 12G /mnt/chargeplan-swap && sudo chmod 600 /mnt/chargeplan-swap && sudo mkswap /mnt/chargeplan-swap && sudo swapon /mnt/chargeplan-swap || echo 'Extra swap unavailable; using runner defaults'
+          fi
+      - name: Build or reuse same-snapshot compatible graph and test routes
+        run: python europe/build.py routing "$COUNTRY" "$GENERATION"
+  publish:
+    needs: [prepare, map_search, routing]
+    if: needs.prepare.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: write
+    env:
+      COUNTRY: ${{ needs.prepare.outputs.country }}
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify all components and publish aggregate last
+        run: python europe/build.py publish "$COUNTRY" "$GENERATION"
+      - name: Automatically advance ordered country queue
+        run: gh workflow run build-europe.yml --repo "$GITHUB_REPOSITORY" --ref main
