@@ -1,0 +1,29 @@
+name: Check all European offline region sources
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'europe/**'
+      - '.github/workflows/check-europe-regions.yml'
+permissions:
+  contents: read
+concurrency:
+  group: europe-region-preflight
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile and verify each country and all administrative regions
+        run: |
+          python -m pip install --only-binary=:all: shapely==2.1.2
+          python -m py_compile europe/build.py germany/build_de.py
+          python europe/build.py preflight
