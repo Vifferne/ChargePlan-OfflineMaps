@@ -123,7 +123,7 @@ ADMIN = {
 
 def official_regions(c,national,features,country_id):
     import unicodedata
-    from shapely.geometry import shape, mapping, MultiPoint
+    from shapely.geometry import shape, mapping, MultiPoint, Point
     from shapely.ops import unary_union, voronoi_diagram
     iso,level,count,license_name=ADMIN[c]
     api='https://www.geoboundaries.org/api/current/gbOpen/'+iso+'/'+level+'/'
@@ -138,6 +138,7 @@ def official_regions(c,national,features,country_id):
     if len(rows)!=count: raise RuntimeError('Incomplete administrative geometry '+c)
     attribution={'provider':'geoBoundaries gbOpen','source':meta['boundarySource'],'source_url':meta['boundarySourceURL'],'license':meta['boundaryLicense'],'license_url':meta.get('licenseSource'),'boundary_id':meta['boundaryID'],'year':meta['boundaryYearRepresented'],'download_url':u,'sha256':boundary_sha,'transformation':'Buffered administrative polygons; remaining national extract coverage assigned to nearest regional representative cell.'}
     country_poly=shape(national['geometry']).buffer(0)
+    extras={rid:shape(g).buffer(0) for rid,g in national.get('additional_geometries',{}).items()}
     official={}; names={}
     for f in rows:
         name=f['properties'].get('shapeName')
@@ -151,13 +152,28 @@ def official_regions(c,national,features,country_id):
         if c=='es' and slug.endswith('-melilla'): slug='melilla'
         rid=c+'-'+slug; geom=shape(f['geometry']).buffer(0)
         if rid in official or not slug or geom.is_empty or not geom.is_valid: raise RuntimeError('Invalid or duplicate administrative region '+name)
-        if geom.difference(country_poly.buffer(.035)).area>geom.area*.02: raise RuntimeError('National extract does not cover administrative region '+name)
+        # The two small autonomous cities have dedicated Geofabrik extracts.
+        # Use the authoritative extraction footprint and validate the actual city,
+        # not offshore/disputed geometry in a different boundary edition.
+        if rid in ('es-ceuta','es-melilla'):
+            anchor={'es-ceuta':(-5.316,35.889),'es-melilla':(-2.938,35.292)}[rid]
+            if rid not in extras or not extras[rid].covers(Point(*anchor)):
+                raise RuntimeError('Dedicated city extract does not cover '+name)
+            print('Dedicated extraction footprint',rid,extras[rid].bounds,'administrative bounds',geom.bounds,flush=True)
+            geom=extras[rid]
+        elif geom.difference(country_poly.buffer(.035)).area>geom.area*.02: raise RuntimeError('National extract does not cover administrative region '+name)
         official[rid]=geom; names[rid]=name
     # Small overlap makes local searches and map rendering stable at borders.
     buffered={rid:poly.buffer(.015) for rid,poly in official.items()}
     union=unary_union(list(buffered.values()))
+    # Allocate mainland data only to regions having that mainland source.
+    # Dedicated island/city packs must never claim mainland data they cannot read.
+    for rid,g in extras.items():
+        if rid not in buffered: raise RuntimeError('Unmatched dedicated source '+rid)
+        buffered[rid]=g
+    union=unary_union(list(buffered.values()))
     remaining=country_poly.difference(union)
-    points={rid:g.representative_point() for rid,g in official.items()}
+    points={rid:g.representative_point() for rid,g in official.items() if rid not in extras}
     cells=voronoi_diagram(MultiPoint(list(points.values())),envelope=country_poly.envelope.buffer(1))
     effective=dict(buffered)
     for cell in cells.geoms:
@@ -183,6 +199,7 @@ def official_regions(c,national,features,country_id):
             for _,child,u in sorted(candidates,key=lambda x:x[0]):
                 if child.covers(geom): source=u; break
         regions[rid]={'id':rid,'country':c,'name':names[rid],'source':source,'bounds':list(official[rid].bounds),'geometry':mapping(geom),'admin_geometry':mapping(official[rid]),'city':None,'route':None,'extract':True,'boundary_attribution':attribution}
+    if extras: attribution['dedicated_extracts']='Canary Islands, Ceuta and Melilla use their official Geofabrik extraction footprints; dedicated city location verified.'
     national['boundary_attribution']=attribution
     print('Verified administrative registry',c,len(regions),', '.join(sorted(names.values())),flush=True)
     return national,regions
@@ -212,7 +229,7 @@ def country_regions(c, features):
         from shapely.geometry import mapping
         from shapely.ops import unary_union
         full=poly
-        sources={}
+        sources={}; footprints={}
         for rid,slug,base in (
             ('es-canarias','canary-islands','https://download.geofabrik.de/africa/canary-islands/'),
             ('es-ceuta','ceuta','https://download.geofabrik.de/europe/spain/ceuta/'),
@@ -229,7 +246,8 @@ def country_regions(c, features):
             if extra_geo.is_empty or not extra_geo.is_valid: raise RuntimeError('Invalid extract polygon for '+rid)
             full=full.union(extra_geo).buffer(0)
             sources[rid]=extra_url
-        national.update(geometry=mapping(full),bounds=list(full.bounds),additional_sources=sources)
+            footprints[rid]=mapping(extra_geo)
+        national.update(geometry=mapping(full),bounds=list(full.bounds),additional_sources=sources,additional_geometries=footprints)
     if not cfg['split']: return national,{c:national}
     return official_regions(c,national,features,fid(country))
 
