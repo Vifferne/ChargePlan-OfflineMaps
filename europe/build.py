@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import timedelta
 from urllib.parse import urlparse
 
@@ -40,6 +41,8 @@ COUNTRY = {c:dict(slug=s,name=n,city=t,route=r,split=b) for c,s,n,t,r,b in COUNT
 GERMAN_REGIONS = dict(d.REGIONS)
 GERMAN_TESTS = list(d.CROSS)
 ORIGINAL_SEARCH = d.search_check
+ORIGINAL_RELEASE = d.release_by_tag
+ORIGINAL_GH = d.gh
 INDEX = 'https://download.geofabrik.de/index-v1.json'
 CROSS = [
     ('de','at','München–Innsbruck',[[48.1374,11.5755],[47.2692,11.4041]]),
@@ -82,6 +85,26 @@ def choose(done, now):
         if c not in done: return c
     due = [c for c in ORDER if now-d.date(done[c]['published_at']) >= timedelta(days=14)]
     return min(due,key=lambda c:d.date(done[c]['published_at'])) if due else None
+
+def wait_release(tag):
+    # New draft releases are eventually consistent in GitHub list/download APIs.
+    # Do not recreate a release because one immediately following read misses it.
+    for delay in (1,2,4,8,15,20,30,30):
+        try: return ORIGINAL_RELEASE(tag)
+        except (RuntimeError,subprocess.CalledProcessError) as err:
+            print('Waiting for release '+tag+': '+str(err),flush=True)
+            time.sleep(delay)
+    return ORIGINAL_RELEASE(tag)
+
+def retry_read(*args):
+    for delay in (2,4,8,15,30):
+        try: return ORIGINAL_GH(*args)
+        except subprocess.CalledProcessError as err:
+            print('Retrying release metadata read:',str(err),flush=True); time.sleep(delay)
+    return ORIGINAL_GH(*args)
+
+d.gh=retry_read
+d.release_by_tag=wait_release
 
 def checked_json(tag, name):
     raw = d.gh('release','download',tag,'--repo',d.REPO,'--pattern',name,'--output','-').encode('utf-8')
@@ -134,6 +157,7 @@ def create_draft(tag, title):
         if len(existing)!=1: raise RuntimeError('Duplicate tag '+tag)
         return
     d.run('gh','release','create',tag,'--repo',d.REPO,'--target',os.environ['GITHUB_SHA'],'--draft','--latest=false','--title',title,'--notes','Independent offline map/search and coordinated routing. The complete aggregate manifest is published last.')
+    wait_release(tag)
 
 def output(**values):
     with open(os.environ['GITHUB_OUTPUT'],'a') as f:
