@@ -27,7 +27,7 @@ jobs:
       - name: Remove only generated boilerplate from release descriptions
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess
+          import json, os, re, subprocess, time
 
           repo = os.environ['GITHUB_REPOSITORY']
           base = 'repos/' + repo + '/releases'
@@ -59,9 +59,19 @@ jobs:
                   continue
               # Only the body is patched: never edit titles, tags, publication
               # status, latest flags, assets, manifests or NOTICE files.
-              updated = api(path, '--method', 'PATCH', '--input', '-', data=json.dumps({'body': ''}))
-              if (updated.get('body') or '').strip() or updated['id'] != rid or updated['tag_name'] != fresh['tag_name'] or updated['name'] != fresh['name']:
-                  raise RuntimeError('Release note verification failed: ' + fresh['tag_name'])
+              api(path, '--method', 'PATCH', '--input', '-', data=json.dumps({'body': ''}))
+              # GitHub release edits may be eventually consistent. Read back the
+              # stored release by its immutable ID; never repeat a PATCH on a
+              # stale response or touch any other metadata.
+              for pause in (1, 2, 4, 8, 15):
+                  time.sleep(pause)
+                  updated = api(path)
+                  if int(updated['id']) != rid or updated['tag_name'] != fresh['tag_name'] or updated['name'] != fresh['name']:
+                      raise RuntimeError('Release identity changed: ' + fresh['tag_name'])
+                  if not (updated.get('body') or '').strip():
+                      break
+              else:
+                  raise RuntimeError('Release description not yet confirmed: ' + fresh['tag_name'])
               changed += 1
               print('Cleaned:', fresh['tag_name'], flush=True)
           print('Descriptions cleaned:', changed, 'of', len(rows), flush=True)
