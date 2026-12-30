@@ -8,6 +8,7 @@ on:
   workflow_run:
     workflows:
       - Build all Germany offline regions
+      - Build European offline countries
       - Build Denmark offline package
       - Build Schleswig-Holstein offline package and compatible routing
       - Clean superseded Germany offline releases
@@ -46,9 +47,12 @@ jobs:
           # Fixed trusted production workflows only; no event payload or downloaded code.
           workflows = (
               "build-germany.yml", "build-denmark.yml", "build-schleswig-holstein.yml",
-              "cleanup-germany.yml", "cleanup-releases.yml",
+              "cleanup-germany.yml", "cleanup-releases.yml", "build-europe.yml",
           )
           MAX_ATTEMPTS = 6
+          EUROPE = "build-europe.yml"
+          IDLE_CHECK = 6 * 3600
+          EXHAUSTED_COOLDOWN = 12 * 3600
           WATCH_BUDGET = 5 * 3600 + 25 * 60
           MAX_ACTIVE_AGE = 48 * 3600
           MAX_RETRY_AGE = 28 * 86400
@@ -102,6 +106,11 @@ jobs:
                       try:
                           r = latest(wf)
                           if r is None:
+                              if wf == EUROPE and time.monotonic() - submitted.get((wf, "first"), -1000000) >= 180:
+                                  print("No Europe run: starting ordered production", flush=True)
+                                  api(f"repos/{repo}/actions/workflows/{wf}/dispatches", "--method", "POST", "-f", "ref=main")
+                                  submitted[(wf, "first")] = time.monotonic()
+                                  outstanding.append(30)
                               previous.pop(wf, None)
                               api_errors.pop(wf, None)
                               continue
@@ -128,6 +137,22 @@ jobs:
                                   outstanding.append(30)
                           elif state in {"active", "backoff"}:
                               outstanding.append(min(60, max(1, delay)))
+                          elif wf == EUROPE and r["status"] == "completed":
+                              # A durable second chance if the next-country dispatch was
+                              # lost, or if an entire retry cycle was exhausted. Never
+                              # abandon the first missing country; prepare selects it again.
+                              elapsed = (now - stamp(r["updated_at"])).total_seconds()
+                              idle = r.get("conclusion") == "success" and elapsed >= IDLE_CHECK
+                              exhausted = state in {"ceiling", "old"} and r.get("conclusion") in {"failure", "timed_out", "startup_failure"} and elapsed >= EXHAUSTED_COOLDOWN
+                              if idle or exhausted:
+                                  dispatch_key = (wf, key, "dispatch")
+                                  if time.monotonic() - submitted.get(dispatch_key, -1000000) >= 180:
+                                      print(f"{wf}: dispatching fresh queue check; exhausted={exhausted}", flush=True)
+                                      api(f"repos/{repo}/actions/workflows/{wf}/dispatches", "--method", "POST", "-f", "ref=main")
+                                      submitted[dispatch_key] = time.monotonic()
+                                  outstanding.append(30)
+                              elif state == "ceiling":
+                                  print(f"::warning::Europe failed {attempt} attempts; retry cycle restarts after 12h; no country skipped", flush=True)
                           api_errors.pop(wf, None)
                       except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
                               ValueError, KeyError) as exc:
