@@ -393,6 +393,110 @@ def maps(c,gen,rid):
         d.download=extract_download; d.write=write_component
     d.build_state(rid)
 
+# Urban centre coordinates can lie on pedestrian areas, service roads or
+# isolated edges. Keep the requested points and all original tests; try bounded
+# correlation alternatives only for routing/location failures. The decoded
+# route geometry must actually reach the requested points within the limit.
+# Do not change routing access restrictions or skip a failed test.
+ROUTE_CORRELATION = (
+    ({}, 1500),
+    ({'radius':200,'search_cutoff':500,'minimum_reachability':50}, 500),
+    ({'radius':500,'search_cutoff':1000,'minimum_reachability':100}, 1000),
+    ({'radius':1000,'search_cutoff':1500,'minimum_reachability':200,
+      'search_filter':{'min_road_class':'residential'}}, 1500),
+)
+AT_LOCAL_TESTS = [
+    ('Linz–Wien (reverse)',[(48.3069,14.2858),(48.2082,16.3738)]),
+    ('Salzburg–Linz',[(47.8095,13.045),(48.3069,14.2858)]),
+]
+AT_CROSS_TESTS = [
+    ('München–Salzburg',[(48.1374,11.5755),(47.8095,13.045)]),
+    ('Agedrup–Wien',[(55.4308,10.4731),(48.2082,16.3738)]),
+]
+
+def route_location_failure(err):
+    msg=str(err).lower()
+    return type(err).__name__=='ValhallaError' and (
+        'no path could be found' in msg or 'no suitable edges' in msg or
+        'no edges found' in msg or 'failed to correlate' in msg)
+
+def route_shape_ends(encoded):
+    # Valhalla native JSON leg shapes use encoded polyline precision 6.
+    i=0; lat=lon=0; first=last=None; count=0
+    def read_delta():
+        nonlocal i
+        value=shift=0
+        while True:
+            if i>=len(encoded) or shift>35:
+                raise RuntimeError('Malformed Valhalla route shape')
+            n=ord(encoded[i])-63; i+=1
+            if not 0<=n<=63: raise RuntimeError('Invalid Valhalla route shape')
+            value|=(n&31)<<shift
+            if n<32: return ~(value>>1) if value&1 else value>>1
+            shift+=5
+    while i<len(encoded):
+        lat+=read_delta(); lon+=read_delta()
+        last=(lat/1e6,lon/1e6)
+        if not (-90<=last[0]<=90 and -180<=last[1]<=180):
+            raise RuntimeError('Valhalla route shape outside coordinate bounds')
+        if first is None: first=last
+        count+=1
+    if count<2: raise RuntimeError('Missing Valhalla route geometry')
+    return first,last
+
+def named_route_test(tiles,tests):
+    from valhalla import Actor,get_config
+    config=get_config(tile_dir=str(tiles.resolve()),tile_extract='')
+    config['mjolnir'].update(tile_url='',max_cache_size=250000000)
+    actor=Actor(config); results=[]
+    for name,points in tests:
+        print('ROUTE TEST',name,json.dumps(points),flush=True)
+        straight=sum(d.distance(a,b) for a,b in zip(points,points[1:]))
+        failures=[]
+        for options,snap_limit in ROUTE_CORRELATION:
+            request={'locations':[{'lat':lat,'lon':lon,'type':'break',**options}
+                                  for lat,lon in points],
+                     'costing':'auto','language':'da-DK','units':'kilometers'}
+            try:
+                reply=actor.route(request)
+            except Exception as err:
+                if not route_location_failure(err): raise
+                failures.append({'options':options,'error':str(err)})
+                print('ROUTE CORRELATION FAILED',name,json.dumps(failures[-1]),flush=True)
+                # Recreate the actor after an exception to avoid residual request state.
+                del actor
+                actor=Actor(config)
+                continue
+            if isinstance(reply,str): reply=json.loads(reply)
+            trip=reply['trip']; km=trip['summary']['length']; legs=trip['legs']
+            if not max(.1,straight*.8)<=km<=straight*3+30 or len(legs)!=len(points)-1 or any(not leg.get('maneuvers') for leg in legs):
+                raise RuntimeError('Invalid route '+name+': '+str(km))
+            offsets=[]
+            for leg,a,b in zip(legs,points,points[1:]):
+                start,end=route_shape_ends(leg['shape'])
+                offsets.extend([round(d.distance(a,start)*1000,3),round(d.distance(b,end)*1000,3)])
+            if max(offsets)>snap_limit:
+                failures.append({'options':options,'error':'route endpoints outside limit','offsets_m':offsets,'limit_m':snap_limit})
+                print('ROUTE CORRELATION FAILED',name,json.dumps(failures[-1]),flush=True)
+                continue
+            result={'name':name,'points':points,'distance_km':km,'legs':len(legs),
+                    'maneuvers':sum(len(l['maneuvers']) for l in legs),
+                    'correlation':{'options':options,'offsets_m':offsets,'limit_m':snap_limit,
+                                   'failed_attempts':failures}}
+            results.append(result); print('ROUTE PASS',json.dumps(result),flush=True)
+            break
+        else:
+            # Preserve a bounded offline endpoint diagnostic for the next incident.
+            try:
+                diagnostic=actor.locate({'locations':[{'lat':lat,'lon':lon,'radius':1000,
+                                'search_cutoff':1500,'minimum_reachability':100} for lat,lon in points],
+                                'costing':'auto','verbose':False})
+                print('ROUTE LOCATE',name,json.dumps(diagnostic,default=str)[:12000],flush=True)
+            except Exception as err:
+                print('ROUTE LOCATE FAILED',name,str(err),flush=True)
+            raise RuntimeError('Required route failed: '+name+' '+json.dumps(failures,ensure_ascii=False))
+    return results
+
 def sample_route(tiles,poly,label):
     # Deterministic interior samples; fail rather than advertise an untested region.
     from shapely.geometry import Point
@@ -450,15 +554,21 @@ def routing(c,gen):
     polys={k:d.get_polygon(k) for k in GERMAN_REGIONS}
     polys.update({k:shape(v['geometry']).buffer(0) for k,v in plan['graph_regions'].items()})
     groups,hashes,membership,graph=d.assign_tiles(tiles,polys)
-    tests=GERMAN_TESTS+[(v['name'],v['route']) for v in plan['nations'].values()]+[(name,pts) for a,b,name,pts in CROSS if a in urls and b in urls]
-    report={'graph_id':graph,'combined':d.route_test(tiles,tests),'single_region':{}}
+    tests=GERMAN_TESTS+[(('Wien–Linz' if k=='at' else v['name']),v['route']) for k,v in plan['nations'].items()]+[(name,pts) for a,b,name,pts in CROSS if a in urls and b in urls]
+    if 'at' in urls: tests+=AT_LOCAL_TESTS+AT_CROSS_TESTS
+    report={'graph_id':graph,'combined':named_route_test(tiles,tests),'single_region':{}}
     for rid,cfg in d.REGIONS.items():
         local=d.WORK/'test-region'; local.mkdir()
         for members,files in groups.items():
             if rid not in members: continue
             for p in files:
                 dest=local/p.relative_to(tiles); dest.parent.mkdir(parents=True,exist_ok=True); os.link(p,dest)
-        report['single_region'][rid]=d.route_test(local,[(cfg['name'],cfg['route'])]) if cfg.get('route') else sample_route(local,shape(cfg['admin_geometry']).buffer(0) if cfg.get('admin_geometry') else polys[rid],cfg['name'])
+        if cfg.get('route'):
+            local_tests=[(('Wien–Linz' if rid=='at' else cfg['name']),cfg['route'])]
+            if rid=='at': local_tests+=AT_LOCAL_TESTS
+            report['single_region'][rid]=named_route_test(local,local_tests)
+        else:
+            report['single_region'][rid]=sample_route(local,shape(cfg['admin_geometry']).buffer(0) if cfg.get('admin_geometry') else polys[rid],cfg['name'])
         shutil.rmtree(local)
     folder=d.DIST/'publish'; folder.mkdir()
     index=d.create_chunks(tiles,groups,hashes,membership,graph,folder,t)
