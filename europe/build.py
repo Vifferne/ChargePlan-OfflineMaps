@@ -62,7 +62,7 @@ CROSS = [
 
 def valid_source(u):
     p = urlparse(u)
-    if p.scheme not in ('http','https') or p.netloc != 'download.geofabrik.de' or not (p.path.startswith('/europe/') or p.path=='/africa/canary-islands-latest.osm.pbf') or not p.path.endswith('-latest.osm.pbf'):
+    if p.scheme not in ('http','https') or p.netloc != 'download.geofabrik.de' or not (p.path.startswith('/europe/') or p.path in ('/africa/canary-islands-latest.osm.pbf','/africa/canary-islands/canary-islands-latest.osm.pbf')) or not p.path.endswith('-latest.osm.pbf'):
         raise RuntimeError('Unapproved source: '+u)
     return 'https://download.geofabrik.de'+p.path
 
@@ -208,10 +208,18 @@ def country_regions(c, features):
     national = make(country,c,cfg['city'],cfg['route'])
     if c=='es':
         from shapely.geometry import mapping
-        extra_url='https://download.geofabrik.de/africa/canary-islands-latest.osm.pbf'
-        extra=[f for f in features if urlparse(pbf(f)).path==urlparse(extra_url).path]
-        if len(extra)!=1: raise RuntimeError('Missing unique Canary Islands extract')
-        full=poly.union(shape(extra[0]['geometry']).buffer(0)).buffer(0)
+        extra_url='https://download.geofabrik.de/africa/canary-islands/canary-islands-latest.osm.pbf'
+        extra=[f for f in features if urlparse(pbf(f)).path.endswith('/canary-islands-latest.osm.pbf') or fid(f).split('/')[-1]=='canary-islands']
+        if len(extra)==1: extra_geo=shape(extra[0]['geometry']).buffer(0)
+        else:
+            # Geofabrik also serves the authoritative extraction geometry directly.
+            from shapely.ops import unary_union
+            with tempfile.TemporaryDirectory() as td:
+                path=Path(td)/'canary.geojson'; d.download('https://download.geofabrik.de/africa/canary-islands/canary-islands.geojson',path)
+                data=json.loads(path.read_text())
+                extra_geo=unary_union([shape(f['geometry']).buffer(0) for f in data['features']]) if data['type']=='FeatureCollection' else shape(data['geometry'] if data['type']=='Feature' else data).buffer(0)
+        if extra_geo.is_empty or not extra_geo.is_valid: raise RuntimeError('Invalid Canary Islands extract polygon')
+        full=poly.union(extra_geo).buffer(0)
         national.update(geometry=mapping(full),bounds=list(full.bounds),additional_sources={'es-canarias':extra_url})
     if not cfg['split']: return national,{c:national}
     return official_regions(c,national,features,fid(country))
