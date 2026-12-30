@@ -1,0 +1,368 @@
+"""Ordered, resumable European production. Existing DK/DE producers are unchanged.
+A complete aggregate is the only discovery marker. Never mix graph IDs.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import timedelta
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'germany'))
+import build_de as d
+
+# Order is a production contract, not the order of the GitHub Releases UI.
+# split countries require a verified subdivision set; fail closed otherwise.
+COUNTRIES = [
+    ('at','austria','Österreich','Wien',[[48.2082,16.3738],[48.3069,14.2858]],False),
+    ('it','italy','Italia','Roma',[[41.9028,12.4964],[43.7696,11.2558]],True),
+    ('no','norway','Norge','Oslo',[[59.9139,10.7522],[59.7439,10.2045]],False),
+    ('se','sweden','Sverige','Stockholm',[[59.3293,18.0686],[59.8586,17.6389]],False),
+    ('fi','finland','Suomi','Helsinki',[[60.1699,24.9384],[60.4518,22.2666]],False),
+    ('es','spain','España','Madrid',[[40.4168,-3.7038],[40.9701,-5.6635]],True),
+    ('pt','portugal','Portugal','Lisboa',[[38.7223,-9.1393],[39.2362,-8.685]],True),
+    ('nl','netherlands','Nederland','Amsterdam',[[52.3676,4.9041],[52.0907,5.1214]],False),
+    ('be','belgium','België','Brussel',[[50.8503,4.3517],[51.2194,4.4025]],False),
+    ('lu','luxembourg','Luxembourg','Luxembourg',[[49.6116,6.1319],[49.847,6.099]],False),
+    ('pl','poland','Polska','Warszawa',[[52.2297,21.0122],[51.7592,19.456]],True),
+    ('fr','france','France','Paris',[[48.8566,2.3522],[49.2583,4.0317]],True),
+]
+ORDER = [x[0] for x in COUNTRIES]
+COUNTRY = {c:dict(slug=s,name=n,city=t,route=r,split=b) for c,s,n,t,r,b in COUNTRIES}
+GERMAN_REGIONS = dict(d.REGIONS)
+GERMAN_TESTS = list(d.CROSS)
+ORIGINAL_SEARCH = d.search_check
+INDEX = 'https://download.geofabrik.de/index-v1.json'
+CROSS = [
+    ('de','at','München–Innsbruck',[[48.1374,11.5755],[47.2692,11.4041]]),
+    ('at','it','Innsbruck–Bolzano',[[47.2692,11.4041],[46.4983,11.3548]]),
+    ('dk','se','København–Malmö',[[55.6761,12.5683],[55.6049,13.0038]]),
+    ('se','no','Göteborg–Oslo',[[57.7089,11.9746],[59.9139,10.7522]]),
+    ('se','fi','Luleå–Tornio',[[65.5848,22.1547],[65.8481,24.1466]]),
+    ('es','pt','Badajoz–Elvas',[[38.8794,-6.9707],[38.8815,-7.1628]]),
+    ('de','nl','Kleve–Nijmegen',[[51.7893,6.1381],[51.8126,5.8372]]),
+    ('de','be','Aachen–Eupen',[[50.7753,6.0839],[50.6309,6.0319]]),
+    ('de','lu','Trier–Luxembourg',[[49.7499,6.6371],[49.6116,6.1319]]),
+    ('de','pl','Frankfurt Oder–Słubice',[[52.3471,14.5506],[52.3509,14.5606]]),
+    ('de','fr','Saarbrücken–Metz',[[49.2402,6.9969],[49.1193,6.1757]]),
+    ('fr','es','Perpignan–Girona',[[42.6887,2.8948],[41.9794,2.8214]]),
+    ('fr','it','Nice–Ventimiglia',[[43.7102,7.2620],[43.7912,7.6076]]),
+]
+
+def valid_source(u):
+    p = urlparse(u)
+    if p.scheme != 'https' or p.netloc != 'download.geofabrik.de' or not p.path.startswith('/europe/') or not p.path.endswith('-latest.osm.pbf'):
+        raise RuntimeError('Unapproved source: '+u)
+    return u
+
+def marker(c, gen): return 'eu-'+c+'-all-'+gen
+
+def region_tag(c, rid, gen):
+    return marker(c,gen) if rid == c else 'eu-'+rid+'-'+gen
+
+def public(r): return not r['draft'] and not r['prerelease'] and bool(r.get('published_at'))
+
+def completed(releases):
+    out = {}
+    for c in ORDER:
+        rows = [r for r in releases if public(r) and re.fullmatch('eu-'+c+r'-all-\d+-\d+',r['tag_name'])]
+        if rows: out[c] = max(rows, key=lambda r:d.date(r['published_at']))
+    return out
+
+def choose(done, now):
+    for c in ORDER:
+        if c not in done: return c
+    due = [c for c in ORDER if now-d.date(done[c]['published_at']) >= timedelta(days=14)]
+    return min(due,key=lambda c:d.date(done[c]['published_at'])) if due else None
+
+def checked_json(tag, name):
+    raw = d.gh('release','download',tag,'--repo',d.REPO,'--pattern',name,'--output','-').encode('utf-8')
+    d.verified_asset(d.release_by_tag(tag),{'filename':name,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
+    return json.loads(raw)
+
+def country_regions(c, features):
+    from shapely.geometry import shape
+    cfg = COUNTRY[c]
+    url = d.BASE+cfg['slug']+'-latest.osm.pbf'
+    hit = [f for f in features if f['properties'].get('urls',{}).get('pbf') == url]
+    if len(hit)!=1: raise RuntimeError('Missing unique Geofabrik country '+c)
+    country = hit[0]
+    poly = shape(country['geometry']).buffer(0)
+    if poly.is_empty: raise RuntimeError('Missing country polygon '+c)
+    def make(f,rid,city=None,route=None):
+        p=f['properties']; geom=shape(f['geometry']).buffer(0)
+        u=valid_source(p['urls']['pbf'])
+        return {'id':rid,'country':c,'name':p.get('name',rid),'source':u,'bounds':list(geom.bounds),'geometry':f['geometry'],'city':city,'route':route}
+    national = make(country,c,cfg['city'],cfg['route'])
+    if not cfg['split']: return national,{c:national}
+    # Use official direct child extracts. Do not silently substitute a whole
+    # country when regional data is requested or accept an incomplete union.
+    children = [f for f in features if f['properties'].get('parent') == country['properties']['id'] and f['properties'].get('urls',{}).get('pbf')]
+    regions={}
+    from shapely.ops import unary_union
+    for f in children:
+        g=shape(f['geometry']).buffer(0)
+        if g.is_empty or not g.intersects(poly): continue
+        slug=f['properties']['urls']['pbf'].rsplit('/',1)[1].removesuffix('-latest.osm.pbf')
+        if not re.fullmatch('[a-z0-9-]+',slug): raise RuntimeError('Invalid extract identifier '+slug)
+        rid=c+'-'+slug
+        regions[rid]=make(f,rid)
+    if len(regions)<2: raise RuntimeError('REGIONAL_CONFIGURATION_REQUIRED: '+c+' has no complete verified subdivision set')
+    union=unary_union([shape(r['geometry']).buffer(0) for r in regions.values()])
+    if poly.difference(union.buffer(.015)).area>poly.area*.005:
+        raise RuntimeError('Subdivision coverage incomplete: '+c)
+    return national,regions
+
+def create_draft(tag, title):
+    existing=[r for r in d.releases() if r['tag_name']==tag]
+    if existing:
+        if len(existing)!=1: raise RuntimeError('Duplicate tag '+tag)
+        return
+    d.run('gh','release','create',tag,'--repo',d.REPO,'--target',os.environ['GITHUB_SHA'],'--draft','--latest=false','--title',title,'--notes','Independent offline map/search and coordinated routing. The complete aggregate manifest is published last.')
+
+def output(**values):
+    with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+        for k,v in values.items(): print(k+'='+str(v),file=f)
+
+def verify_marker(r,c):
+    m=checked_json(r['tag_name'],'manifest.json')
+    if m.get('region',{}).get('id')!=c or m.get('version')!=r['tag_name'] or m.get('package_type')!='aggregate' or not m.get('graph_id') or not m.get('files'):
+        raise RuntimeError('Invalid complete marker '+r['tag_name'])
+    if COUNTRY[c]['split'] and len(m.get('regions',[]))<2: raise RuntimeError('Missing subdivision manifests '+c)
+    hosts={r['tag_name']:d.release_by_tag(r['tag_name'])}
+    for item in m['files']:
+        t=item['url'].split('/releases/download/',1)[1].split('/',1)[0]
+        if item['url']!=d.url(t,item['filename']): raise RuntimeError('Invalid asset URL')
+        if t not in hosts: hosts[t]=d.release_by_tag(t)
+        if not public(hosts[t]): raise RuntimeError('Asset host not published '+t)
+        d.verified_asset(hosts[t],item)
+    for e in m.get('regions',[]):
+        t=e['release_tag']; rr=hosts.get(t) or d.release_by_tag(t)
+        if not public(rr): raise RuntimeError('Regional manifest unpublished '+t)
+        raw=d.gh('release','download',t,'--repo',d.REPO,'--pattern','manifest.json','--output','-').encode('utf-8')
+        h=hashlib.sha256(raw).hexdigest()
+        d.verified_asset(rr,{'filename':'manifest.json','bytes':len(raw),'sha256':h})
+        rm=json.loads(raw)
+        if h!=e['manifest_sha256'] or rm['graph_id']!=m['graph_id'] or rm['region']['id']!=e['id']: raise RuntimeError('Invalid child manifest '+t)
+    for key in ('routing_index','validation','production_plan'): d.verified_asset(hosts[r['tag_name']],m[key])
+    return m
+
+def prepare():
+    rows=d.releases()
+    if not any(public(r) and re.fullmatch(r'de-all-\d+-\d+',r['tag_name']) for r in rows):
+        raise RuntimeError('Germany must be fully published before Europe production')
+    done=completed(rows)
+    # Keep every last-good generation. Prune only strictly older releases of
+    # the same country after all replacement assets and manifests are verified.
+    for cc,latest in done.items():
+        older=[r for r in rows if public(r) and re.fullmatch('eu-'+cc+r'-all-\d+-\d+',r['tag_name']) and d.date(r['published_at'])<d.date(latest['published_at'])]
+        if older and d.now()-d.date(latest['published_at'])>=timedelta(hours=24):
+            verify_marker(latest,cc)
+            for old in older:
+                om=checked_json(old['tag_name'],'manifest.json')
+                if om['region']['id']!=cc or om['version']!=old['tag_name']: raise RuntimeError('Old release identity mismatch')
+                oldgen=om['generation']
+                for e in om.get('regions',[]):
+                    tag=e['release_tag']
+                    if tag!=region_tag(cc,e['id'],oldgen) or not e['id'].startswith(cc+'-'): raise RuntimeError('Invalid old regional release')
+                    if any(r['tag_name']==tag and public(r) for r in rows): d.run('gh','release','delete',tag,'--repo',d.REPO,'--yes','--cleanup-tag')
+                d.run('gh','release','delete',old['tag_name'],'--repo',d.REPO,'--yes','--cleanup-tag')
+    c=choose(done,d.now())
+    if c is None:
+        output(due='false',country='',generation='',matrix='[]')
+        print('All planned European countries are current.'); return
+    gen=os.environ['GITHUB_RUN_ID']+'-1' # immutable across failed-job retries
+    t=marker(c,gen)
+    draft=[r for r in rows if r['tag_name']==t]
+    if draft and any(a['name']=='production-plan.json' for a in draft[0].get('assets',[])):
+        plan=checked_json(t,'production-plan.json')
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            index=Path(td)/'index.json'; d.download(INDEX,index)
+            features=json.loads(index.read_text())['features']
+        national,regions=country_regions(c,features)
+        graph_regions={}; nations={}
+        for old in ORDER:
+            if old==c:
+                nations[c]=national; graph_regions.update(regions)
+            elif old in done:
+                verify_marker(done[old],old)
+                prior=checked_json(done[old]['tag_name'],'production-plan.json')
+                nations[old]=prior['national']; graph_regions.update(prior['regions'])
+        plan={'schema_version':1,'country':c,'generation':gen,'created_at':d.now().isoformat(),'national':national,'regions':regions,'nations':nations,'graph_regions':graph_regions}
+        create_draft(t,COUNTRY[c]['name']+' offline data '+gen)
+        for rid,cfg in regions.items():
+            if rid!=c: create_draft(region_tag(c,rid,gen),cfg['name']+' offline data '+gen)
+        d.DIST.mkdir(exist_ok=True); p=d.DIST/'production-plan.json'; d.write(p,plan); d.upload(t,p)
+        checked_json(t,'production-plan.json')
+    if plan['country']!=c or plan['generation']!=gen: raise RuntimeError('Plan mismatch')
+    output(due='true',country=c,generation=gen,matrix=json.dumps(sorted(plan['regions']),separators=(',',':')))
+    print('Selected country:',c,'regions:',list(plan['regions']),'graph countries:',list(plan['nations']),flush=True)
+
+def configure(c,gen):
+    plan=checked_json(marker(c,gen),'production-plan.json')
+    if plan['country']!=c or plan['generation']!=gen: raise RuntimeError('Immutable build plan mismatch')
+    d.GEN=gen
+    d.REGIONS={**GERMAN_REGIONS,**plan['graph_regions']}
+    d.STATES=sorted(plan['regions'])
+    d.tag=lambda r: marker(c,gen) if r=='all' else region_tag(c,r,gen)
+    d.source=lambda r: plan['graph_regions'][r]['source'] if r in plan['graph_regions'] else d.BASE+('denmark-latest.osm.pbf' if r=='dk' else 'germany/'+GERMAN_REGIONS[r]['slug']+'-latest.osm.pbf')
+    return plan
+
+def generic_search(path,city):
+    if city: return ORIGINAL_SEARCH(path,city)
+    db=sqlite3.connect(path)
+    try:
+        db.execute('CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(main, search, row)')
+        words=[r[0] for r in db.execute('SELECT term FROM tokens WHERE length(term)>=4 ORDER BY doc DESC LIMIT 100')]
+        for w in words:
+            if w.isalpha():
+                try: return ORIGINAL_SEARCH(path,w)
+                except RuntimeError as err:
+                    if not str(err).startswith(('Missing city','Missing fuzzy')): raise
+        raise RuntimeError('No verified regional exact/fuzzy search token')
+    finally: db.close()
+
+def maps(c,gen,rid):
+    plan=configure(c,gen)
+    if rid not in plan['regions']: raise RuntimeError('Unknown region')
+    t=d.tag(rid); r=d.release_by_tag(t)
+    if any(a['name']=='map-search.json' for a in r['assets']):
+        try:
+            m=checked_json(t,'map-search.json')
+            if m['region']!=rid or m['generation']!=gen or {f['role'] for f in m['files']}!={'map','search'}: raise RuntimeError('Wrong component')
+            for f in m['files']: d.verified_asset(r,f)
+            print('Reusing verified map/search '+rid); return
+        except RuntimeError:
+            if not r['draft']: raise
+    d.search_check=generic_search
+    d.build_state(rid)
+
+def sample_route(tiles,poly,label):
+    # Deterministic interior samples; fail rather than advertise an untested region.
+    from shapely.geometry import Point
+    from valhalla import Actor,get_config
+    cfg=get_config(tile_dir=str(tiles.resolve()),tile_extract=''); cfg['mjolnir']['tile_url']=''; cfg['mjolnir']['max_cache_size']=250000000
+    actor=Actor(cfg)
+    x0,y0,x1,y1=poly.bounds
+    points=[(poly.representative_point().y,poly.representative_point().x)]
+    for i in range(1,10):
+        for j in range(1,10):
+            x=x0+(x1-x0)*i/10; y=y0+(y1-y0)*j/10
+            if poly.contains(Point(x,y)): points.append((y,x))
+    for a in points[:24]:
+        for b in sorted(points,key=lambda b:abs(d.distance(a,b)-30))[:4]:
+            straight=d.distance(a,b)
+            if not 3<straight<120: continue
+            try:
+                reply=actor.route({'locations':[{'lat':lat,'lon':lon,'type':'break','radius':5000,'search_cutoff':8000} for lat,lon in (a,b)],'costing':'auto','units':'kilometers'})
+                if isinstance(reply,str): reply=json.loads(reply)
+                trip=reply['trip']; km=trip['summary']['length']
+                if straight*.6<=km<=straight*3+30 and len(trip['legs'])==1 and trip['legs'][0].get('maneuvers'):
+                    return [{'name':label,'distance_km':km,'points':[a,b],'legs':1,'maneuvers':len(trip['legs'][0]['maneuvers'])}]
+            except (RuntimeError, ValueError, KeyError): pass
+    raise RuntimeError('No validated local route in '+label)
+
+def routing(c,gen):
+    from shapely.geometry import shape
+    from valhalla import get_config
+    plan=configure(c,gen); t=d.tag('all'); rel=d.release_by_tag(t)
+    if any(a['name']=='routing-index.json' for a in rel['assets']):
+        try:
+            idx=checked_json(t,'routing-index.json'); report=checked_json(t,'validation.json')
+            if set(idx['regions'])!=set(d.REGIONS) or idx['graph_id']!=report['graph_id'] or set(report['single_region'])!=set(d.REGIONS): raise RuntimeError('Incomplete prior graph')
+            for f in idx['parts']: d.verified_asset(rel,f)
+            print('Reusing verified routing graph'); return
+        except RuntimeError:
+            if not rel['draft']: raise
+    d.clean_dirs(); sources=[]; paths=[]
+    urls={'de':d.BASE+'germany-latest.osm.pbf','dk':d.BASE+'denmark-latest.osm.pbf',**{k:v['source'] for k,v in plan['nations'].items()}}
+    for k,u in urls.items():
+        p=d.WORK/(k+'.osm.pbf'); d.download(valid_source(u),p); paths.append(p)
+        sources.append({'region':k,'url':u,'snapshot':d.snapshot(p),'sha256':d.sha(p)})
+    if len({s['snapshot'] for s in sources})!=1: raise RuntimeError('Mixed OSM snapshots; retry with synchronized extracts')
+    merged=d.WORK/'europe.osm.pbf'; d.run('osmium','merge',*paths,'-o',merged)
+    info=json.loads(subprocess.check_output(['osmium','fileinfo','-e','-j',str(merged)],text=True))['data']
+    if info['objects_ordered'] is not True or info.get('multiple_versions') is not False: raise RuntimeError('Merged graph input not ordered/unique')
+    merged_sha=d.sha(merged)
+    for p in paths: p.unlink()
+    tiles=d.WORK/'tiles'; tiles.mkdir()
+    cfg=get_config(tile_dir=str(tiles.resolve()),tile_extract=''); cfg['mjolnir'].update({'admin':str((d.WORK/'admins.sqlite').resolve()),'concurrency':2,'max_cache_size':500000000,'tile_url':''})
+    conf=d.WORK/'valhalla.json'; d.write(conf,cfg)
+    d.run(sys.executable,'-m','valhalla','valhalla_build_admins','-c',conf,merged)
+    d.run(sys.executable,'-m','valhalla','valhalla_build_tiles','-c',conf,merged); merged.unlink()
+    polys={k:d.get_polygon(k) for k in GERMAN_REGIONS}
+    polys.update({k:shape(v['geometry']).buffer(0) for k,v in plan['graph_regions'].items()})
+    groups,hashes,membership,graph=d.assign_tiles(tiles,polys)
+    tests=GERMAN_TESTS+[(v['name'],v['route']) for v in plan['nations'].values()]+[(name,pts) for a,b,name,pts in CROSS if a in urls and b in urls]
+    report={'graph_id':graph,'combined':d.route_test(tiles,tests),'single_region':{}}
+    for rid,cfg in d.REGIONS.items():
+        local=d.WORK/'test-region'; local.mkdir()
+        for members,files in groups.items():
+            if rid not in members: continue
+            for p in files:
+                dest=local/p.relative_to(tiles); dest.parent.mkdir(parents=True,exist_ok=True); os.link(p,dest)
+        report['single_region'][rid]=d.route_test(local,[(cfg['name'],cfg['route'])]) if cfg.get('route') else sample_route(local,polys[rid],cfg['name'])
+        shutil.rmtree(local)
+    folder=d.DIST/'publish'; folder.mkdir()
+    index=d.create_chunks(tiles,groups,hashes,membership,graph,folder,t)
+    index.update(source={'sources':sources,'snapshot':sources[0]['snapshot'],'graph_input_sha256':merged_sha},validation=report)
+    d.write(folder/'routing-index.json',index); d.write(folder/'validation.json',report)
+    d.upload(t,folder/'routing-index.json',folder/'validation.json')
+
+def upload_manifest(t,folder,m):
+    folder.mkdir(parents=True,exist_ok=True); p=folder/'manifest.json'; d.write(p,m)
+    r=d.release_by_tag(t)
+    if r['draft']: d.upload(t,p,ROOT/'NOTICE.md')
+    d.verified_asset(d.release_by_tag(t),d.asset_record(p,t,'manifest','json'))
+    return {'id':m['region']['id'],'name':m['region']['name'],'release_tag':t,'manifest_url':d.url(t,'manifest.json'),'manifest_sha256':d.sha(p),'download_bytes':m['download_bytes'],'installed_bytes':m['installed_bytes']}
+
+def publish(c,gen):
+    plan=configure(c,gen); t=d.tag('all'); r=d.release_by_tag(t)
+    idx=checked_json(t,'routing-index.json'); report=checked_json(t,'validation.json')
+    if set(idx['regions'])!=set(d.REGIONS) or set(report['single_region'])!=set(d.REGIONS) or report['graph_id']!=idx['graph_id']: raise RuntimeError('Incomplete routing validation')
+    parts={p['filename']:p for p in idx['parts']}
+    for p in parts.values(): d.verified_asset(r,p)
+    d.DIST.mkdir(exist_ok=True)
+    assets={}
+    for n in ('routing-index.json','validation.json','production-plan.json'):
+        p=d.DIST/n; p.write_text(d.gh('release','download',t,'--repo',d.REPO,'--pattern',n,'--output','-'),encoding='utf-8')
+        a=d.asset_record(p,t,'metadata','json'); d.verified_asset(r,a); assets[n]=a
+    allfiles={}; entries=[]
+    def base(rid,cfg,tag,files):
+        return {'schema_version':3,'region':{'id':rid,'name':cfg['name'],'country_code':c.upper(),'bounds':cfg['bounds']},'version':tag,'generation':gen,'graph_id':idx['graph_id'],'built_at':plan['created_at'],'routing_source':idx['source'],'routing_coverage':{'compatible_regions':sorted(idx['regions']),'graph':'coordinated-shared-chunks','aggregate_manifest':d.url(t,'manifest.json'),'index':assets['routing-index.json']},'files':files,'download_bytes':sum(f['bytes'] for f in files),'installed_bytes':sum(f['installed_bytes'] for f in files),'attribution':d.ATTRIBUTION}
+    for rid,cfg in sorted(plan['regions'].items()):
+        rt=d.tag(rid); rr=d.release_by_tag(rt); meta=checked_json(rt,'map-search.json')
+        if meta['region']!=rid or meta['generation']!=gen or {f['role'] for f in meta['files']}!={'map','search'}: raise RuntimeError('Invalid map/search '+rid)
+        for f in meta['files']: d.verified_asset(rr,f)
+        route=[parts[n] for n in idx['regions'][rid]]
+        if not route or any(rid not in f['regions'] or f['graph_id']!=idx['graph_id'] for f in route): raise RuntimeError('Missing compatible route '+rid)
+        files=meta['files']+route
+        for f in files: allfiles[f['url']]=f
+        if rid!=c:
+            m=base(rid,cfg,rt,files); m.update(source=meta['source'],feature_counts=meta['feature_counts'],validation=report['single_region'][rid]); entries.append(upload_manifest(rt,d.DIST/rid,m))
+    files=list(allfiles.values()); m=base(c,plan['national'],t,files)
+    m.update(package_type='aggregate',regions=entries,source=idx['source'],routing_index=assets['routing-index.json'],validation=assets['validation.json'],production_plan=assets['production-plan.json'],download_plan='Deduplicate by immutable URL and SHA-256. Install routing only from one compatible graph ID.')
+    upload_manifest(t,d.DIST/'aggregate',m)
+    for e in entries:
+        if d.release_by_tag(e['release_tag'])['draft']: d.run('gh','release','edit',e['release_tag'],'--repo',d.REPO,'--draft=false','--latest=false')
+    if d.release_by_tag(t)['draft']: d.run('gh','release','edit',t,'--repo',d.REPO,'--draft=false','--latest=false')
+    checked_json(t,'manifest.json')
+    print('COMPLETE',c,gen,m['download_bytes'],m['installed_bytes'],flush=True)
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['prepare','map','routing','publish']); p.add_argument('country',nargs='?'); p.add_argument('generation',nargs='?'); p.add_argument('region',nargs='?'); a=p.parse_args()
+    if a.mode=='prepare': prepare()
+    else:
+        if a.country not in COUNTRY or not re.fullmatch(r'\d+-\d+',a.generation or ''): raise RuntimeError('Invalid production identity')
+        if a.mode=='map': maps(a.country,a.generation,a.region)
+        elif a.mode=='routing': routing(a.country,a.generation)
+        else: publish(a.country,a.generation)
