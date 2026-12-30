@@ -43,7 +43,8 @@ jobs:
               return json.loads(subprocess.check_output(['gh', 'api', path, *args], input=data, text=True, timeout=90))
 
           def eligible(r):
-              return ((r.get('author') or {}).get('login') == 'github-actions[bot]'
+              return (not r.get('draft') and bool(r.get('published_at'))
+                      and (r.get('author') or {}).get('login') == 'github-actions[bot]'
                       and re.fullmatch(r'(?:eu-|de-|dk-|routing-dk-)[a-z0-9-]*[0-9]+-[0-9]+', r['tag_name'])
                       and (r.get('body') or '').strip() in generated)
 
@@ -67,7 +68,7 @@ jobs:
                   time.sleep(pause)
                   updated = api(path)
                   if int(updated['id']) != rid or updated['tag_name'] != fresh['tag_name'] or updated['name'] != fresh['name']:
-                      raise RuntimeError('Release identity changed: ' + fresh['tag_name'])
+                      raise RuntimeError('Release identity changed: ' + json.dumps({k:[fresh.get(k),updated.get(k)] for k in ('id','tag_name','name')}))
                   if not (updated.get('body') or '').strip():
                       break
               else:
