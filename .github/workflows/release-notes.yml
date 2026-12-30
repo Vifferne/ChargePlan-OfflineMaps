@@ -1,0 +1,68 @@
+name: Keep release notes minimal
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-notes.yml']
+  workflow_run:
+    workflows:
+      - Build all Germany offline regions
+      - Build European offline countries
+      - Build Denmark offline package
+      - Build Schleswig-Holstein offline package and compatible routing
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: write
+concurrency:
+  group: release-note-cleanup
+  cancel-in-progress: false
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Remove only generated boilerplate from release descriptions
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          base = 'repos/' + repo + '/releases'
+          generated = {
+              'Independent offline map/search and coordinated routing. The complete aggregate manifest is published last.',
+              'Validated regional offline data. The all-Germany manifest is published last and identifies the complete compatible generation.',
+              'Validated Denmark map, Valhalla graph and OSM search database. See manifest.json and NOTICE.md.',
+              'Independent Schleswig-Holstein map, search and compatible routing tiles. See manifest.json.',
+              'Routing-only companion for seamless DK–DE-SH navigation; no map or search re-download needed. See manifest.json.',
+          }
+
+          def api(path, *args, data=None):
+              return json.loads(subprocess.check_output(['gh', 'api', path, *args], input=data, text=True, timeout=90))
+
+          def eligible(r):
+              return ((r.get('author') or {}).get('login') == 'github-actions[bot]'
+                      and re.fullmatch(r'(?:eu-|de-|dk-|routing-dk-)[a-z0-9-]*[0-9]+-[0-9]+', r['tag_name'])
+                      and (r.get('body') or '').strip() in generated)
+
+          rows = [r for page in api(base + '?per_page=100', '--paginate', '--slurp') for r in page]
+          changed = 0
+          for row in rows:
+              if not eligible(row):
+                  continue
+              rid = int(row['id'])
+              path = base + '/' + str(rid)
+              fresh = api(path)
+              if not eligible(fresh):
+                  continue
+              # Only the body is patched: never edit titles, tags, publication
+              # status, latest flags, assets, manifests or NOTICE files.
+              updated = api(path, '--method', 'PATCH', '--input', '-', data=json.dumps({'body': ''}))
+              if (updated.get('body') or '').strip() or updated['id'] != rid or updated['tag_name'] != fresh['tag_name'] or updated['name'] != fresh['name']:
+                  raise RuntimeError('Release note verification failed: ' + fresh['tag_name'])
+              changed += 1
+              print('Cleaned:', fresh['tag_name'], flush=True)
+          print('Descriptions cleaned:', changed, 'of', len(rows), flush=True)
+          PY
