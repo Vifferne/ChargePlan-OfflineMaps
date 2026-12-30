@@ -59,9 +59,9 @@ CROSS = [
 
 def valid_source(u):
     p = urlparse(u)
-    if p.scheme != 'https' or p.netloc != 'download.geofabrik.de' or not p.path.startswith('/europe/') or not p.path.endswith('-latest.osm.pbf'):
+    if p.scheme not in ('http','https') or p.netloc != 'download.geofabrik.de' or not p.path.startswith('/europe/') or not p.path.endswith('-latest.osm.pbf'):
         raise RuntimeError('Unapproved source: '+u)
-    return u
+    return 'https://download.geofabrik.de'+p.path
 
 def marker(c, gen): return 'eu-'+c+'-all-'+gen
 
@@ -92,26 +92,33 @@ def country_regions(c, features):
     from shapely.geometry import shape
     cfg = COUNTRY[c]
     url = d.BASE+cfg['slug']+'-latest.osm.pbf'
-    hit = [f for f in features if f['properties'].get('urls',{}).get('pbf') == url]
-    if len(hit)!=1: raise RuntimeError('Missing unique Geofabrik country '+c)
+    # Catalog entries historically use HTTP or HTTPS and can have URL aliases.
+    # Match the canonical country identifier or exact path, then use HTTPS only.
+    def fid(f): return str(f['properties'].get('id') or f.get('id') or '')
+    def pbf(f): return f['properties'].get('urls',{}).get('pbf') or ''
+    hit=[f for f in features if urlparse(pbf(f)).path==urlparse(url).path]
+    if not hit: hit=[f for f in features if fid(f).split('/')[-1]==cfg['slug'] and f['properties'].get('parent')=='europe']
+    if len(hit)!=1:
+        print('Catalog candidates:',[(fid(f),pbf(f)) for f in features if cfg['slug'] in fid(f).lower()][:15],flush=True)
+        raise RuntimeError('Missing unique Geofabrik country '+c)
     country = hit[0]
     poly = shape(country['geometry']).buffer(0)
     if poly.is_empty: raise RuntimeError('Missing country polygon '+c)
     def make(f,rid,city=None,route=None):
         p=f['properties']; geom=shape(f['geometry']).buffer(0)
-        u=valid_source(p['urls']['pbf'])
+        u=valid_source(url if rid==c else p['urls']['pbf'])
         return {'id':rid,'country':c,'name':p.get('name',rid),'source':u,'bounds':list(geom.bounds),'geometry':f['geometry'],'city':city,'route':route}
     national = make(country,c,cfg['city'],cfg['route'])
     if not cfg['split']: return national,{c:national}
     # Use official direct child extracts. Do not silently substitute a whole
     # country when regional data is requested or accept an incomplete union.
-    children = [f for f in features if f['properties'].get('parent') == country['properties']['id'] and f['properties'].get('urls',{}).get('pbf')]
+    children = [f for f in features if f['properties'].get('parent') == fid(country) and f['properties'].get('urls',{}).get('pbf')]
     regions={}
     from shapely.ops import unary_union
     for f in children:
         g=shape(f['geometry']).buffer(0)
         if g.is_empty or not g.intersects(poly): continue
-        slug=f['properties']['urls']['pbf'].rsplit('/',1)[1].removesuffix('-latest.osm.pbf')
+        slug=urlparse(f['properties']['urls']['pbf']).path.rsplit('/',1)[1].removesuffix('-latest.osm.pbf')
         if not re.fullmatch('[a-z0-9-]+',slug): raise RuntimeError('Invalid extract identifier '+slug)
         rid=c+'-'+slug
         regions[rid]=make(f,rid)
