@@ -91,6 +91,23 @@ class Recovery(unittest.TestCase):
         self.assertEqual(payloads,[False,False])
         self.assertEqual(self.target.read_bytes(),DATA)
 
+    def test_germany_redirect_uses_official_dated_checksum(self):
+        base="https://download.geofabrik.de/europe/germany-latest.osm.pbf"
+        dated="https://download.geofabrik.de/europe/germany/germany-261230.osm.pbf"
+        calls=[]
+        def fetch(url,target,family="",head=False,resume=False,large=False):
+            calls.append(url)
+            if url==base and head: return g.GERMANY_MIRROR
+            if url==g.GERMANY_STATE: target.write_text("sequenceNumber=1234\ntimestamp=2026-12-30T21:00:00Z\n")
+            elif url==dated and head: pass
+            elif url==dated+".md5": target.write_text(MD5+"  germany-261230.osm.pbf")
+            elif url==dated: target.write_bytes(DATA)
+            else: self.fail("Unexpected source: "+url)
+            return url
+        with patch.object(g,"transfer",fetch): g.download(base,self.target)
+        self.assertEqual(self.target.read_bytes(),DATA)
+        self.assertEqual(calls,[base,g.GERMANY_STATE,dated,dated+".md5",dated])
+
     def test_wrong_payload_is_not_published_or_cached(self):
         def corrupt(url,target,family,resume):
             target.write_bytes(DATA+b"wrong")

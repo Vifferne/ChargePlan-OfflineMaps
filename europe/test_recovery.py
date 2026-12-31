@@ -66,3 +66,13 @@ with tempfile.TemporaryDirectory() as td:
         b.shared_parent(url,third,folder)
         assert fetch.call_count==2 and third.read_bytes()==b'checked source bytes'
 print('PASS: bounded 20-region batches, verified parent reuse and corruption recovery')
+
+# New workflow versions continue a verified recent generation, not another
+# fresh release. The exact plan bytes remain the identity of every asset.
+now=b.d.now().isoformat()
+candidate={'tag_name':tag,'draft':True,'created_at':now,'assets':[{'name':b.PLAN_NAME,'state':'uploaded'},{'name':'map-search.json','state':'uploaded'}]}
+with patch.object(b,'read_release_asset',return_value=raw):
+    assert b.recover_recent_generation(c,{},[candidate])==raw
+    assert b.recover_recent_generation(c,{},[dict(candidate,draft=False)]) is None
+    assert b.recover_recent_generation(c,{},[dict(candidate,created_at='2020-01-01T00:00:00Z')]) is None
+print('PASS: verified recent draft recovery across workflow versions')

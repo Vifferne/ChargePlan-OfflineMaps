@@ -1,4 +1,5 @@
 """Resilient downloads from the public Geofabrik service, never a different extract."""
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,6 +11,8 @@ import time
 from urllib.parse import urlsplit
 
 HOST = "download.geofabrik.de"
+GERMANY_MIRROR = "https://ftp.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/germany-latest.osm.pbf"
+GERMANY_STATE = "https://download.geofabrik.de/europe/germany/updates/state.txt"
 RETRIES = ((0, ""), (3, "-4"), (8, ""), (20, "-4"), (45, "-6"), (90, ""))
 MAX_CACHE_BYTES = 2 * 1024**3
 PBF_MAX_AGE = 36 * 3600
@@ -63,6 +66,43 @@ def validate_metadata(path, url):
     else:
         raise ValueError("Unrecognized Geofabrik metadata")
 
+def germany_latest(url):
+    return url in ("https://download.geofabrik.de/europe/germany-latest.osm.pbf",
+                   "https://download.geofabrik.de/europe/germany/germany-latest.osm.pbf")
+
+def read_state(text):
+    values = {}
+    for line in text.splitlines():
+        if line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key in values:
+            raise ValueError("Duplicate replication state field")
+        values[key] = value.strip().replace("\\:", ":")
+    seq = int(values["sequenceNumber"])
+    if not 0 <= seq < 10**9:
+        raise ValueError("Invalid replication sequence")
+    stamp = datetime.fromisoformat(values["timestamp"].replace("Z", "+00:00"))
+    if stamp.tzinfo is None or stamp.utcoffset().total_seconds() != 0:
+        raise ValueError("Replication timestamp must be UTC")
+    return seq, stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+def canonical_germany(url, family, statefile):
+    # The observed GWDG redirect is a mutable mirror. Never assume that it
+    # contains the same day as other countries. Pin the official dated file
+    # from the official replication state and check its official MD5.
+    outcome = transfer(GERMANY_STATE, statefile, family)
+    if outcome not in (GERMANY_STATE, "https://download.geofabrik.de/europe/germany-updates/state.txt"):
+        raise ValueError("Unexpected Germany replication state redirect")
+    _, stamp = read_state(statefile.read_text())
+    date = datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%y%m%d")
+    dated = "https://download.geofabrik.de/europe/germany/germany-"+date+".osm.pbf"
+    result = transfer(dated, None, family, head=True)
+    if not approved_extract(dated, result):
+        raise ValueError("Official Germany dated extract not available")
+    print("Geofabrik mirror redirect: using official dated extract", result, flush=True)
+    return result
+
 def transfer(url, target, family="", head=False, resume=False, large=False):
     args = ["curl", "--fail", "--silent", "--show-error", "--location",
             "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
@@ -78,7 +118,7 @@ def transfer(url, target, family="", head=False, resume=False, large=False):
             args.extend(["--continue-at", "-"])
         args.extend(["--output", str(target)])
     out = subprocess.check_output(args + [url], text=True).strip()
-    if not trusted(out):
+    if not trusted(out) and not (head and germany_latest(url) and out == GERMANY_MIRROR):
         raise ValueError("Unexpected Geofabrik redirect: " + out)
     return out
 
@@ -165,10 +205,14 @@ def download(url, target):
                     # Geofabrik publishes dated files, and redirects latest to them.
                     # Resume only a dated, checksum-verified identity.
                     resolved = transfer(url, None, family, head=True)
+                    if germany_latest(url) and resolved == GERMANY_MIRROR:
+                        resolved = canonical_germany(url, family, checksum)
                     if not approved_extract(url, resolved):
                         raise ValueError("Unrecognized Geofabrik extract redirect: " + url + " -> " + resolved)
                     print("Geofabrik resolved extract:", url, "->", resolved, flush=True)
-                    transfer(resolved + ".md5", checksum, family)
+                    checksum_url = transfer(resolved + ".md5", checksum, family)
+                    if not checksum_url.endswith(".md5") or not approved_extract(resolved, checksum_url.removesuffix(".md5")):
+                        raise ValueError("Geofabrik checksum redirect points to another extract")
                     token = checksum.read_text().split()[0].lower()
                     if not re.fullmatch(r"[a-f0-9]{32}", token):
                         raise ValueError("Invalid Geofabrik checksum")
@@ -196,7 +240,7 @@ def download(url, target):
                 except OSError as err:
                     print("Geofabrik backup unavailable:", err, flush=True)
                 return
-            except (subprocess.CalledProcessError, OSError, ValueError, IndexError) as err:
+            except (subprocess.CalledProcessError, OSError, ValueError, IndexError, KeyError) as err:
                 last = err
                 # A server ignoring Range or reporting completion must be retried
                 # from zero unless the entire pinned payload verifies.
