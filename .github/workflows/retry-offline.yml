@@ -127,11 +127,14 @@ jobs:
                               if last_post is not None and time.monotonic() - last_post < 180:
                                   outstanding.append(30)
                               else:
-                                  print(f"{wf}: re-running ONLY failed jobs in {key[0]} "
+                                  action = "rerun" if wf == EUROPE else "rerun-failed-jobs"
+                                  print(f"{wf}: {action} in {key[0]} "
                                         f"(attempt {attempt+1})", flush=True)
+                                  # Europe must re-run prepare too: it restores the immutable plan,
+                                  # repairs missing drafts and reuses verified maps/routing.
                                   # GitHub rejects re-runs of pending/in-progress runs.
                                   # If this POST fails, the next poll reads fresh state.
-                                  api(f"repos/{repo}/actions/runs/{key[0]}/rerun-failed-jobs",
+                                  api(f"repos/{repo}/actions/runs/{key[0]}/{action}",
                                       "--method", "POST")
                                   submitted[key] = time.monotonic()
                                   outstanding.append(30)
@@ -182,3 +185,4 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
+
