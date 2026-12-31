@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'germany'))
 import build_de as d
 import geofabrik
+import source_checkpoint
 
 # Geofabrik resilience is shared by every country in the European queue.
 _original_download = d.download
@@ -210,14 +211,16 @@ def check_plan_bytes(raw, digest, c, gen):
         raise RuntimeError('Incomplete graph region registry')
     return plan
 
-def restored_plan(gen):
+def restored_plan(gen=None):
     """All previous successful attempts in this run must agree byte for byte."""
     copies=[]
     for p in sorted(RESTORED_DIR.glob('chargeplan-plan-*/'+PLAN_NAME)):
         raw=p.read_bytes(); digest=(p.parent/'plan.sha256').read_text().strip()
         plan=json.loads(raw)
         if plan.get('country') not in COUNTRY: raise RuntimeError('Unknown restored plan country')
-        check_plan_bytes(raw,digest,plan['country'],gen)
+        selected=plan.get('generation')
+        if not re.fullmatch(r'\d+-\d+',selected or ''): raise RuntimeError('Invalid restored generation')
+        check_plan_bytes(raw,digest,plan['country'],gen or selected)
         copies.append(raw)
     if copies and any(raw!=copies[0] for raw in copies):
         raise RuntimeError('Conflicting immutable workflow plans; refusing to build')
@@ -417,6 +420,42 @@ def verify_marker(r,c):
     for key in ('routing_index','validation','production_plan'): d.verified_asset(hosts[r['tag_name']],m[key])
     return m
 
+def recover_recent_generation(c,done,rows):
+    """Continue an existing checked draft after a workflow code update.
+
+    Reuse the exact immutable plan, never move assets between generations.
+    Only a recent unpublished generation of the next ordered country qualifies.
+    Each worker still checks the exact file identities before reusing a result.
+    """
+    candidates=[]
+    for r in rows:
+        m=re.fullmatch(r'eu-'+c+r'-all-(\d+-\d+)',r.get('tag_name',''))
+        if not m or not r.get('draft') or not r.get('created_at'): continue
+        if not timedelta(0)<=d.now()-d.date(r['created_at'])<=timedelta(hours=36): continue
+        gen=m.group(1)
+        if not any(a.get('name')==PLAN_NAME and a.get('state')=='uploaded' for a in r.get('assets',[])): continue
+        related=[x for x in rows if x.get('draft') and re.fullmatch(r'eu-'+c+r'(?:-all|-[a-z0-9-]+)-'+gen,x.get('tag_name',''))]
+        progress=sum(any(a.get('name')=='map-search.json' and a.get('state')=='uploaded' for a in x.get('assets',[])) for x in related)
+        graph=any(a.get('name')=='routing-index.json' and a.get('state')=='uploaded' for a in r.get('assets',[]))
+        if progress or graph: candidates.append((progress+int(graph),r['created_at'],gen))
+    for _,__,gen in sorted(candidates,reverse=True):
+        try:
+            raw=read_release_asset(marker(c,gen),PLAN_NAME)
+            plan=check_plan_bytes(raw,hashlib.sha256(raw).hexdigest(),c,gen)
+            if set(plan['nations'])!={c,*done}: continue
+            if COUNTRY[c]['split'] and len(plan['regions'])!=ADMIN[c][2]: continue
+            # Verify compatibility with all previously published national plans.
+            for old in done:
+                if old==c: continue
+                prior=checked_json(done[old]['tag_name'],PLAN_NAME)
+                if plan['nations'][old]!=prior['national'] or any(plan['graph_regions'].get(rid)!=cfg for rid,cfg in prior['regions'].items()):
+                    raise RuntimeError('Previous national plan changed')
+            print('Recovering checked incomplete generation',c,gen,flush=True)
+            return raw
+        except (RuntimeError,ValueError,KeyError) as err:
+            print('Ignoring incompatible incomplete generation',gen,str(err),flush=True)
+    return None
+
 def prepare():
     rows=d.releases()
     if not any(public(r) and re.fullmatch(r'de-all-\d+-\d+',r['tag_name']) for r in rows):
@@ -441,8 +480,12 @@ def prepare():
     if c is None:
         output(due='false',country='',generation='',matrix='[]')
         print('All planned European countries are current.'); return
-    gen=os.environ['GITHUB_RUN_ID']+'-1' # immutable across failed-job retries
-    restored=restored_plan(gen)
+    gen=os.environ['GITHUB_RUN_ID']+'-1' # default for a fresh country generation
+    restored=restored_plan()
+    if restored is None and os.environ.get('GITHUB_RUN_ATTEMPT','1')=='1':
+        restored=recover_recent_generation(c,done,rows)
+    if restored is not None:
+        gen=json.loads(restored)['generation']
     if restored is not None:
         old_country=json.loads(restored)['country']
         if old_country in done and done[old_country]['tag_name']==marker(old_country,gen):
@@ -708,14 +751,15 @@ def routing(c,gen):
     urls={'de':d.BASE+'germany-latest.osm.pbf','dk':d.BASE+'denmark-latest.osm.pbf',**{k:v['source'] for k,v in plan['nations'].items()}}
     for nation in plan['nations'].values(): urls.update(nation.get('additional_sources',{}))
     for k,u in urls.items():
-        p=d.WORK/(k+'.osm.pbf'); d.download(valid_source(u),p); paths.append(p)
-        sources.append({'region':k,'url':u,'snapshot':d.snapshot(p),'sha256':d.sha(p)})
+        p=d.WORK/(k+'.osm.pbf'); mode=source_checkpoint.acquire(valid_source(u),p); paths.append(p)
+        sources.append({'region':k,'url':u,'snapshot':d.snapshot(p),'sha256':d.sha(p),'source_mode':mode})
     if len({s['snapshot'] for s in sources})!=1: raise RuntimeError('Mixed OSM snapshots; retry with synchronized extracts')
     merged=d.WORK/'europe.osm.pbf'; d.run('osmium','merge',*paths,'-o',merged)
     info=json.loads(subprocess.check_output(['osmium','fileinfo','-e','-j',str(merged)],text=True))['data']
     if info['objects_ordered'] is not True or info.get('multiple_versions') is not False: raise RuntimeError('Merged graph input not ordered/unique')
     merged_sha=d.sha(merged)
     for p in paths: p.unlink()
+    source_checkpoint.trim_for_graph(d.WORK)
     tiles=d.WORK/'tiles'; tiles.mkdir()
     cfg=get_config(tile_dir=str(tiles.resolve()),tile_extract=''); cfg['mjolnir'].update({'admin':str((d.WORK/'admins.sqlite').resolve()),'concurrency':2,'max_cache_size':500000000,'tile_url':''})
     conf=d.WORK/'valhalla.json'; d.write(conf,cfg)
