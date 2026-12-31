@@ -592,6 +592,7 @@ def maps(c,gen,rid):
         except RuntimeError:
             if not r['draft']: raise
     d.search_check=generic_search
+    d.compressed=transport.package_component
     cfg=plan['regions'][rid]
     if cfg.get('extract'):
         original_download=d.download; original_write=d.write; provenance={}

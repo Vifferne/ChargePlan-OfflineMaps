@@ -61,6 +61,37 @@ def restore(asset, target, raw_sha, raw_size):
         raise ValueError("Stored part failed integrity checks")
 
 
+def package_component(source, folder, tag, role, fmt):
+    """Package verified map/search components without maximum compression."""
+    raw_size = source.stat().st_size
+    raw_sha = d.sha(source)
+    raw_name = source.name
+    target = folder / (raw_name + ".zst")
+    started = time.monotonic()
+    # PMTiles already compresses individual tiles. Use fast compression there;
+    # fall back to a denser level only when the release asset limit requires it.
+    level = "-3" if role == "map" else "-8"
+    subprocess.run(["zstd", "-q", level, "--long=25", "-T2", "-o", str(target), str(source)], check=True)
+    if target.stat().st_size >= 2 * 1024**3 and raw_size >= 2 * 1024**3:
+        target.unlink()
+        subprocess.run(["zstd", "-q", "--ultra", "-22", "--long=25", "-T2", "-o", str(target), str(source)], check=True)
+    if decoded_sha(target) != (raw_sha, raw_size):
+        raise RuntimeError("Lossless component round-trip failed: " + raw_name)
+    compression = "zstd"
+    if target.stat().st_size >= raw_size:
+        target.unlink()
+        target = folder / raw_name
+        os.link(source, target)
+        compression = "none"
+    if not 0 < target.stat().st_size < 2 * 1024**3:
+        raise RuntimeError("Transport file exceeds GitHub asset limit: " + raw_name)
+    result = dict(role=role, format=fmt, filename=target.name, bytes=target.stat().st_size,
+                  sha256=d.sha(target), compression=compression, installed_filename=raw_name,
+                  installed_bytes=raw_size, installed_sha256=raw_sha, url=d.url(tag, target.name))
+    print(json.dumps({**result, "elapsed_seconds":round(time.monotonic()-started,2)}),flush=True)
+    return result
+
+
 def make_part(job, tiles, hashes, folder, tag, existing, previous):
     members, files = job
     with tempfile.TemporaryDirectory(dir=folder) as temp:

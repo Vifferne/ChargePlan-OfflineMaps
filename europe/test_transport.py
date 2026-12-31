@@ -12,6 +12,28 @@ import transport as t
 
 
 class TransportTest(unittest.TestCase):
+    def test_component_packaging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "publish"
+            out.mkdir()
+            for role, name, data in (
+                ("map", "test.pmtiles", t.os.urandom(16384)),
+                ("search", "test.sqlite", b"fixture database" * 4096),
+            ):
+                source = root / name
+                source.write_bytes(data)
+                result = t.package_component(source, out, "draft", role, "fixture")
+                asset = out / result["filename"]
+                self.assertEqual(result["installed_sha256"], t.d.sha(source))
+                self.assertEqual(result["sha256"], t.d.sha(asset))
+                self.assertEqual(result["installed_bytes"], len(data))
+                if result["compression"] == "zstd":
+                    self.assertEqual(t.decoded_sha(asset), (t.d.sha(source),len(data)))
+                else:
+                    self.assertEqual(asset.read_bytes(),data)
+                self.assertEqual(result["role"],role)
+
     def test_resume_and_changed_part(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
