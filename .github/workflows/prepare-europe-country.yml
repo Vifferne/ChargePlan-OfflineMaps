@@ -36,6 +36,14 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: shapely==2.1.2
           python europe/test_staging.py
+      - name: Restore verified Geofabrik metadata backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/metadata
+          key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: |
+            geofabrik-v1-metadata-
       - name: Create or restore exact independent map plan
         id: plan
         env:
@@ -50,6 +58,13 @@ jobs:
           path: workflow-plan/
           if-no-files-found: error
           retention-days: 7
+      - name: Preserve verified Geofabrik metadata backup
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/metadata
+          key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
   map_search:
     needs: prepare
     if: needs.prepare.outputs.due == 'true'
