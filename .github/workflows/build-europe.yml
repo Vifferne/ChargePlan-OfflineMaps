@@ -37,6 +37,7 @@ jobs:
           python -m py_compile europe/build.py germany/build_de.py
           python europe/test_recovery.py
           python europe/test_geofabrik.py
+          python europe/test_source_checkpoint.py
           python - <<'PY'
           import sys, datetime as dt
           sys.path.insert(0,'europe')
@@ -199,6 +200,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y osmium-tool zstd
           python -m pip install --only-binary=:all: -r requirements.txt shapely==2.1.2
+          python europe/test_source_checkpoint.py
           df -h .
           free -h
           if [ "$(df -PB1 . | awk 'NR==2 {print $4}')" -gt 64424509440 ]; then
@@ -212,8 +214,23 @@ jobs:
           key: geofabrik-v1-pbf-routing-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             geofabrik-v1-pbf-routing-
+      - name: Restore bounded verified replication checkpoints
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .chargeplan-source-cache
+          key: chargeplan-replication-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            chargeplan-replication-v1-
       - name: Build or reuse same-snapshot compatible graph and test routes
         run: python europe/build.py routing "$COUNTRY" "$GENERATION"
+      - name: Preserve verified replication checkpoints for the next run
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .chargeplan-source-cache
+          key: chargeplan-replication-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve verified Geofabrik backup even if production fails
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v4
