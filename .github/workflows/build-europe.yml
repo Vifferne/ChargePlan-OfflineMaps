@@ -22,6 +22,8 @@ jobs:
       country: ${{ steps.plan.outputs.country }}
       generation: ${{ steps.plan.outputs.generation }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+      artifact: ${{ steps.plan.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +35,7 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: shapely==2.1.2
           python -m py_compile europe/build.py germany/build_de.py
+          python europe/test_recovery.py
           python - <<'PY'
           import sys, datetime as dt
           sys.path.insert(0,'europe')
@@ -49,11 +52,28 @@ jobs:
           assert b.region_tag('it','it-lazio','42-1')=='eu-it-lazio-42-1'
           print('Queue invariant checks passed')
           PY
+      - name: Restore immutable plan from earlier attempts (if any)
+        if: github.run_attempt > 1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: chargeplan-plan-${{ github.run_id }}-*
+          path: restored-plans
+          merge-multiple: false
       - name: Select next verified generation
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: python europe/build.py prepare
+      - name: Save independent checksummed production plan
+        if: ${{ !cancelled() && hashFiles('workflow-plan/production-plan.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chargeplan-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: workflow-plan/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: false
   map_search:
     needs: prepare
     if: needs.prepare.outputs.due == 'true'
@@ -69,6 +89,7 @@ jobs:
     env:
       COUNTRY: ${{ needs.prepare.outputs.country }}
       GENERATION: ${{ needs.prepare.outputs.generation }}
+      PLAN_SHA256: ${{ needs.prepare.outputs.plan_sha256 }}
       REGION: ${{ matrix.region }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -78,6 +99,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Download exact immutable plan for this attempt
+        if: needs.prepare.outputs.plan_sha256 != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: workflow-plan
+      - name: Verify plan before spending runner resources
+        if: needs.prepare.outputs.plan_sha256 != ''
+        run: |
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0,'europe')
+          import build as b
+          b.check_plan_bytes((b.PLAN_DIR/b.PLAN_NAME).read_bytes(),os.environ['PLAN_SHA256'],os.environ['COUNTRY'],os.environ['GENERATION'])
+          print('Immutable plan verified')
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -101,6 +138,7 @@ jobs:
     env:
       COUNTRY: ${{ needs.prepare.outputs.country }}
       GENERATION: ${{ needs.prepare.outputs.generation }}
+      PLAN_SHA256: ${{ needs.prepare.outputs.plan_sha256 }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -109,6 +147,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Download exact immutable plan for this attempt
+        if: needs.prepare.outputs.plan_sha256 != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: workflow-plan
+      - name: Verify plan before spending runner resources
+        if: needs.prepare.outputs.plan_sha256 != ''
+        run: |
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0,'europe')
+          import build as b
+          b.check_plan_bytes((b.PLAN_DIR/b.PLAN_NAME).read_bytes(),os.environ['PLAN_SHA256'],os.environ['COUNTRY'],os.environ['GENERATION'])
+          print('Immutable plan verified')
+          PY
       - name: Install production tools and inspect runner capacity
         run: |
           sudo apt-get update
@@ -132,6 +186,7 @@ jobs:
     env:
       COUNTRY: ${{ needs.prepare.outputs.country }}
       GENERATION: ${{ needs.prepare.outputs.generation }}
+      PLAN_SHA256: ${{ needs.prepare.outputs.plan_sha256 }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -140,7 +195,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Download exact immutable plan for this attempt
+        if: needs.prepare.outputs.plan_sha256 != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: workflow-plan
+      - name: Verify plan before spending runner resources
+        if: needs.prepare.outputs.plan_sha256 != ''
+        run: |
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0,'europe')
+          import build as b
+          b.check_plan_bytes((b.PLAN_DIR/b.PLAN_NAME).read_bytes(),os.environ['PLAN_SHA256'],os.environ['COUNTRY'],os.environ['GENERATION'])
+          print('Immutable plan verified')
+          PY
       - name: Verify all components and publish aggregate last
         run: python europe/build.py publish "$COUNTRY" "$GENERATION"
       - name: Automatically advance ordered country queue
         run: gh workflow run build-europe.yml --repo "$GITHUB_REPOSITORY" --ref main
+

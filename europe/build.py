@@ -106,10 +106,66 @@ def retry_read(*args):
 d.gh=retry_read
 d.release_by_tag=wait_release
 
+def read_release_asset(tag, name):
+    """Fetch by immutable asset ID, including authenticated draft releases.
+
+    Never depend on the public/tag download endpoint for a draft. Verify exact
+    bytes (not a decoded/re-encoded string), and retry eventual consistency.
+    """
+    for delay in (0, 2, 4, 8, 15, 30):
+        if delay: time.sleep(delay)
+        try:
+            r=d.release_by_tag(tag)
+            matches=[a for a in r['assets'] if a['name']==name and a.get('state')=='uploaded']
+            if len(matches)!=1: raise RuntimeError('Missing unique uploaded asset '+tag+'/'+name)
+            aid=int(matches[0]['id'])
+            raw=subprocess.check_output(['gh','api',f'repos/{d.REPO}/releases/assets/{aid}',
+                '-H','Accept: application/octet-stream'],timeout=120)
+            d.verified_asset(r,{'filename':name,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
+            return raw
+        except (RuntimeError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as err:
+            print('Retrying verified asset ID read:',tag,name,str(err),flush=True)
+            last=err
+    raise RuntimeError('Cannot read verified asset '+tag+'/'+name) from last
+
 def checked_json(tag, name):
-    raw = d.gh('release','download',tag,'--repo',d.REPO,'--pattern',name,'--output','-').encode('utf-8')
-    d.verified_asset(d.release_by_tag(tag),{'filename':name,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
-    return json.loads(raw)
+    return json.loads(read_release_asset(tag,name))
+
+PLAN_DIR=ROOT/'workflow-plan'
+RESTORED_DIR=ROOT/'restored-plans'
+PLAN_NAME='production-plan.json'
+
+def check_plan_bytes(raw, digest, c, gen):
+    if not re.fullmatch(r'[a-f0-9]{64}',digest) or hashlib.sha256(raw).hexdigest()!=digest:
+        raise RuntimeError('Production plan checksum mismatch')
+    plan=json.loads(raw)
+    if plan.get('schema_version')!=1 or plan.get('country')!=c or plan.get('generation')!=gen:
+        raise RuntimeError('Immutable build plan identity mismatch')
+    if not plan.get('regions') or not plan.get('national') or c not in plan.get('nations',{}):
+        raise RuntimeError('Incomplete immutable production plan')
+    if set(plan['regions'])-set(plan.get('graph_regions',{})):
+        raise RuntimeError('Incomplete graph region registry')
+    return plan
+
+def restored_plan(gen):
+    """All previous successful attempts in this run must agree byte for byte."""
+    copies=[]
+    for p in sorted(RESTORED_DIR.glob('chargeplan-plan-*/'+PLAN_NAME)):
+        raw=p.read_bytes(); digest=(p.parent/'plan.sha256').read_text().strip()
+        plan=json.loads(raw)
+        if plan.get('country') not in COUNTRY: raise RuntimeError('Unknown restored plan country')
+        check_plan_bytes(raw,digest,plan['country'],gen)
+        copies.append(raw)
+    if copies and any(raw!=copies[0] for raw in copies):
+        raise RuntimeError('Conflicting immutable workflow plans; refusing to build')
+    return copies[0] if copies else None
+
+def stage_plan(raw):
+    PLAN_DIR.mkdir(parents=True,exist_ok=True)
+    digest=hashlib.sha256(raw).hexdigest()
+    (PLAN_DIR/PLAN_NAME).write_bytes(raw)
+    (PLAN_DIR/'plan.sha256').write_text(digest+'\n',encoding='ascii')
+    return digest
 
 # Verified administrative coverage, not Geofabrik macro-region counts.
 # GeoBoundaries gbOpen metadata points to versioned, licensed geometry files.
@@ -279,7 +335,7 @@ def verify_marker(r,c):
     for e in m.get('regions',[]):
         t=e['release_tag']; rr=hosts.get(t) or d.release_by_tag(t)
         if not public(rr): raise RuntimeError('Regional manifest unpublished '+t)
-        raw=d.gh('release','download',t,'--repo',d.REPO,'--pattern','manifest.json','--output','-').encode('utf-8')
+        raw=read_release_asset(t,'manifest.json')
         h=hashlib.sha256(raw).hexdigest()
         d.verified_asset(rr,{'filename':'manifest.json','bytes':len(raw),'sha256':h})
         rm=json.loads(raw)
@@ -312,11 +368,33 @@ def prepare():
         output(due='false',country='',generation='',matrix='[]')
         print('All planned European countries are current.'); return
     gen=os.environ['GITHUB_RUN_ID']+'-1' # immutable across failed-job retries
+    restored=restored_plan(gen)
+    if restored is not None:
+        old_country=json.loads(restored)['country']
+        if old_country in done and done[old_country]['tag_name']==marker(old_country,gen):
+            verify_marker(done[old_country],old_country)
+            output(due='false',country='',generation='',matrix='[]')
+            print('This generation is already verified and published.'); return
+        if old_country!=c: raise RuntimeError('Restored plan does not match the ordered queue')
     t=marker(c,gen)
     draft=[r for r in rows if r['tag_name']==t]
-    if draft and any(a['name']=='production-plan.json' for a in draft[0].get('assets',[])):
-        plan=checked_json(t,'production-plan.json')
-    else:
+    if len(draft)>1: raise RuntimeError('Duplicate generation release '+t)
+    raw=restored
+    # Prefer the independent artifact, but compare any surviving release copy.
+    if draft:
+        r=d.release_by_tag(t)
+        if not r['draft']: raise RuntimeError('Refusing to overwrite published generation '+t)
+        if any(a['name']==PLAN_NAME and a.get('state')=='uploaded' for a in r['assets']):
+            release_raw=read_release_asset(t,PLAN_NAME)
+            if raw is not None and raw!=release_raw:
+                raise RuntimeError('Release and workflow plan disagree')
+            raw=release_raw
+    if raw is None:
+        # Never construct a replacement plan for surviving partial output.
+        # A fresh queue generation can be started if both immutable copies are lost.
+        related=[r for r in rows if re.fullmatch(r'eu-'+c+r'(?:-all|-[a-z0-9-]+)-'+gen,r['tag_name'])]
+        if any(d.release_by_tag(r['tag_name'])['assets'] for r in related):
+            raise RuntimeError('No verified plan remains for existing generation assets; refusing to mix generations')
         with tempfile.TemporaryDirectory() as td:
             index=Path(td)/'index.json'; d.download(INDEX,index)
             features=json.loads(index.read_text())['features']
@@ -327,21 +405,39 @@ def prepare():
                 nations[c]=national; graph_regions.update(regions)
             elif old in done:
                 verify_marker(done[old],old)
-                prior=checked_json(done[old]['tag_name'],'production-plan.json')
+                prior=checked_json(done[old]['tag_name'],PLAN_NAME)
                 nations[old]=prior['national']; graph_regions.update(prior['regions'])
         plan={'schema_version':1,'country':c,'generation':gen,'created_at':d.now().isoformat(),'national':national,'regions':regions,'nations':nations,'graph_regions':graph_regions}
-        create_draft(t,COUNTRY[c]['name']+' offline data '+gen)
-        for rid,cfg in regions.items():
-            if rid!=c: create_draft(region_tag(c,rid,gen),cfg['name']+' offline data '+gen)
-        d.DIST.mkdir(exist_ok=True); p=d.DIST/'production-plan.json'; d.write(p,plan); d.upload(t,p)
-        checked_json(t,'production-plan.json')
+        raw=(json.dumps(plan,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+    digest=hashlib.sha256(raw).hexdigest()
+    plan=check_plan_bytes(raw,digest,c,gen)
+    stage_plan(raw)
+    # Always re-establish required drafts on full retries, using the same plan.
+    # A missing draft is not permission to change the generation or boundaries.
+    create_draft(t,COUNTRY[c]['name']+' offline data '+gen)
+    for rid,cfg in plan['regions'].items():
+        if rid!=c: create_draft(region_tag(c,rid,gen),cfg['name']+' offline data '+gen)
+    # The independent plan is staged even if creating/uploading a draft fails.
+    # The artifact remains available to the next full retry.
+    r=d.release_by_tag(t)
+    if not any(a['name']==PLAN_NAME and a.get('state')=='uploaded' for a in r['assets']):
+        d.upload(t,PLAN_DIR/PLAN_NAME)
+    if read_release_asset(t,PLAN_NAME)!=raw:
+        raise RuntimeError('Production plan release copy does not match staged plan')
     if plan['country']!=c or plan['generation']!=gen: raise RuntimeError('Plan mismatch')
-    output(due='true',country=c,generation=gen,matrix=json.dumps(sorted(plan['regions']),separators=(',',':')))
+    output(due='true',country=c,generation=gen,plan_sha256=digest,artifact='chargeplan-plan-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ.get('GITHUB_RUN_ATTEMPT','1'),matrix=json.dumps(sorted(plan['regions']),separators=(',',':')))
     print('Selected country:',c,'regions:',list(plan['regions']),'graph countries:',list(plan['nations']),flush=True)
 
 def configure(c,gen):
-    plan=checked_json(marker(c,gen),'production-plan.json')
-    if plan['country']!=c or plan['generation']!=gen: raise RuntimeError('Immutable build plan mismatch')
+    expected=os.environ.get('PLAN_SHA256')
+    if expected is not None:
+        # The verified prepare artifact is the worker's immutable source of truth.
+        raw=(PLAN_DIR/PLAN_NAME).read_bytes()
+        plan=check_plan_bytes(raw,expected,c,gen)
+    else:
+        # Backwards compatibility only for older workflow definitions.
+        plan=checked_json(marker(c,gen),PLAN_NAME)
+        if plan['country']!=c or plan['generation']!=gen: raise RuntimeError('Immutable build plan mismatch')
     d.GEN=gen
     d.REGIONS={**GERMAN_REGIONS,**plan['graph_regions']}
     d.STATES=sorted(plan['regions'])
@@ -593,7 +689,7 @@ def publish(c,gen):
     d.DIST.mkdir(exist_ok=True)
     assets={}
     for n in ('routing-index.json','validation.json','production-plan.json'):
-        p=d.DIST/n; p.write_text(d.gh('release','download',t,'--repo',d.REPO,'--pattern',n,'--output','-'),encoding='utf-8')
+        p=d.DIST/n; p.write_bytes(read_release_asset(t,n))
         a=d.asset_record(p,t,'metadata','json'); d.verified_asset(r,a); assets[n]=a
     allfiles={}; entries=[]
     def base(rid,cfg,tag,files):
@@ -640,3 +736,4 @@ if __name__=='__main__':
         if a.mode=='map': maps(a.country,a.generation,a.region)
         elif a.mode=='routing': routing(a.country,a.generation)
         else: publish(a.country,a.generation)
+
