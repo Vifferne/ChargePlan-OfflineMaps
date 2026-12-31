@@ -1,0 +1,141 @@
+name: Prepare European country maps
+run-name: Prepare maps · ${{ inputs.country }}
+on:
+  workflow_dispatch:
+    inputs:
+      country:
+        description: Country code from the current European plan
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: europe-map-preparation-${{ inputs.country }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      due: ${{ steps.plan.outputs.due }}
+      country: ${{ steps.plan.outputs.country }}
+      generation: ${{ steps.plan.outputs.generation }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate producer and staged adoption
+        run: |
+          python -m pip install --only-binary=:all: shapely==2.1.2
+          python europe/test_staging.py
+      - name: Create or restore exact independent map plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COUNTRY: ${{ inputs.country }}
+        run: python europe/staging.py prepare "$COUNTRY"
+      - name: Save independent map plan
+        if: steps.plan.outputs.due == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: workflow-plan/
+          if-no-files-found: error
+          retention-days: 7
+  map_search:
+    needs: prepare
+    if: needs.prepare.outputs.due == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        group: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: write
+    env:
+      COUNTRY: ${{ needs.prepare.outputs.country }}
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+      PLAN_SHA256: ${{ needs.prepare.outputs.plan_sha256 }}
+      REGIONS: ${{ toJSON(matrix.group.regions) }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download exact immutable plan for this attempt
+        if: needs.prepare.outputs.plan_sha256 != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}
+          path: workflow-plan
+      - name: Verify plan before spending runner resources
+        if: needs.prepare.outputs.plan_sha256 != ''
+        run: |
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0,'europe')
+          import build as b
+          b.check_plan_bytes((b.PLAN_DIR/b.PLAN_NAME).read_bytes(),os.environ['PLAN_SHA256'],os.environ['COUNTRY'],os.environ['GENERATION'])
+          print('Immutable plan verified')
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install pinned production tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: -r requirements.txt
+          df -h .
+          free -h
+      - name: Restore verified Geofabrik backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/pbf
+          key: geofabrik-v1-pbf-map-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            geofabrik-v1-pbf-map-${{ matrix.group.id }}-
+      - name: Build or reuse verified independent regional batch
+        run: python europe/build.py map-batch "$COUNTRY" "$GENERATION" "$REGIONS"
+      - name: Preserve verified Geofabrik backup even if production fails
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/pbf
+          key: geofabrik-v1-pbf-map-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  ready:
+    needs: [prepare, map_search]
+    if: needs.prepare.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COUNTRY: ${{ needs.prepare.outputs.country }}
+      GENERATION: ${{ needs.prepare.outputs.generation }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify all prepared components and mark ready
+        run: python europe/staging.py ready "$COUNTRY" "$GENERATION"
