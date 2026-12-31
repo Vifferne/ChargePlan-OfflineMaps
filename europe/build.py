@@ -21,6 +21,8 @@ sys.path.insert(0, str(ROOT / 'germany'))
 import build_de as d
 import geofabrik
 import source_checkpoint
+import transport
+from baseline_store import Store
 
 # Geofabrik resilience is shared by every country in the European queue.
 _original_download = d.download
@@ -437,7 +439,8 @@ def recover_recent_generation(c,done,rows):
         related=[x for x in rows if x.get('draft') and re.fullmatch(r'eu-'+c+r'(?:-all|-[a-z0-9-]+)-'+gen,x.get('tag_name',''))]
         progress=sum(any(a.get('name')=='map-search.json' and a.get('state')=='uploaded' for a in x.get('assets',[])) for x in related)
         graph=any(a.get('name')=='routing-index.json' and a.get('state')=='uploaded' for a in r.get('assets',[]))
-        if progress or graph: candidates.append((progress+int(graph),r['created_at'],gen))
+        partial = any(a.get('state')=='uploaded' and re.fullmatch(r'routing-[0-9a-f]{64}\.tar\.zst',a.get('name','')) for a in r.get('assets',[]))
+        if progress or graph or partial: candidates.append((progress+int(graph),r['created_at'],gen))
     for _,__,gen in sorted(candidates,reverse=True):
         try:
             raw=read_release_asset(marker(c,gen),PLAN_NAME)
@@ -748,11 +751,19 @@ def routing(c,gen):
         except RuntimeError:
             if not rel['draft']: raise
     d.clean_dirs(); sources=[]; paths=[]
+    backup=Store() if os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GH_TOKEN') else None
     urls={'de':d.BASE+'germany-latest.osm.pbf','dk':d.BASE+'denmark-latest.osm.pbf',**{k:v['source'] for k,v in plan['nations'].items()}}
     for nation in plan['nations'].values(): urls.update(nation.get('additional_sources',{}))
     for k,u in urls.items():
-        p=d.WORK/(k+'.osm.pbf'); mode=source_checkpoint.acquire(valid_source(u),p); paths.append(p)
+        p=d.WORK/(k+'.osm.pbf'); mode=source_checkpoint.acquire(valid_source(u),p,backup); paths.append(p)
         sources.append({'region':k,'url':u,'snapshot':d.snapshot(p),'sha256':d.sha(p),'source_mode':mode})
+    if len({s['snapshot'] for s in sources})!=1 and any(s['source_mode']!='full' for s in sources):
+        print('Incremental snapshot mismatch; retrying with verified full extracts',flush=True)
+        for s,p in zip(sources,paths):
+            if s['source_mode']=='full': continue
+            p.unlink()
+            geofabrik.download(valid_source(s['url']),p)
+            s.update(snapshot=d.snapshot(p),sha256=d.sha(p),source_mode='full')
     if len({s['snapshot'] for s in sources})!=1: raise RuntimeError('Mixed OSM snapshots; retry with synchronized extracts')
     merged=d.WORK/'europe.osm.pbf'; d.run('osmium','merge',*paths,'-o',merged)
     info=json.loads(subprocess.check_output(['osmium','fileinfo','-e','-j',str(merged)],text=True))['data']
@@ -785,7 +796,7 @@ def routing(c,gen):
             report['single_region'][rid]=sample_route(local,shape(cfg['admin_geometry']).buffer(0) if cfg.get('admin_geometry') else polys[rid],cfg['name'])
         shutil.rmtree(local)
     folder=d.DIST/'publish'; folder.mkdir()
-    index=d.create_chunks(tiles,groups,hashes,membership,graph,folder,t)
+    index=transport.create_chunks(tiles,groups,hashes,membership,graph,folder,t)
     index.update(source={'sources':sources,'snapshot':sources[0]['snapshot'],'graph_input_sha256':merged_sha},validation=report)
     d.write(folder/'routing-index.json',index); d.write(folder/'validation.json',report)
     d.upload(t,folder/'routing-index.json',folder/'validation.json')
@@ -855,5 +866,6 @@ if __name__=='__main__':
         elif a.mode=='map-batch': map_batch(a.country,a.generation,json.loads(a.region))
         elif a.mode=='routing': routing(a.country,a.generation)
         else: publish(a.country,a.generation)
+
 
 

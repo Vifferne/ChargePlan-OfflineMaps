@@ -76,3 +76,12 @@ with patch.object(b,'read_release_asset',return_value=raw):
     assert b.recover_recent_generation(c,{},[dict(candidate,draft=False)]) is None
     assert b.recover_recent_generation(c,{},[dict(candidate,created_at='2020-01-01T00:00:00Z')]) is None
 print('PASS: verified recent draft recovery across workflow versions')
+# Exercise the new storage and transport path before preparing production.
+import shutil, unittest
+from test_baseline_store import BaselineTest
+suite=unittest.defaultTestLoader.loadTestsFromTestCase(BaselineTest)
+if shutil.which('zstd'):
+    from test_transport import TransportTest
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TransportTest))
+if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+    raise SystemExit(1)

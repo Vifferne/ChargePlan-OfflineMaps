@@ -198,10 +198,16 @@ def update(url,old,meta,target):
         print(f"Incremental source update: {url}, {n} diffs, {total} compressed bytes",flush=True)
         return result,"incremental"
 
-def acquire(url,target):
+def acquire(url,target,store=None):
     """Return one valid PBF, plus auditable source mode for graph metadata."""
     target=Path(target); target.parent.mkdir(parents=True,exist_ok=True)
     restored=checkpoint(url)
+    remote=target.with_suffix(".baseline.pbf")
+    if restored is None and store:
+        try:
+            restored=store.restore(url,remote)
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as err:
+            print("Durable source backup unavailable:",url,str(err),flush=True)
     if restored:
         old,m=restored
         try:
@@ -211,17 +217,32 @@ def acquire(url,target):
             target.unlink(missing_ok=True)
         else:
             try:
-                if mode=="unchanged": os.utime(old,None)
+                if mode=="unchanged" and old!=remote: os.utime(old,None)
                 else: remember(url,target,ident,m["full_verified_at"],mode)
-            except OSError as err: print("Checkpoint persistence unavailable:",err,flush=True)
+            except OSError as err:
+                print("Checkpoint persistence unavailable:",err,flush=True)
+            if store and old!=remote:
+                save_backup(store,url,target,ident,m["full_verified_at"])
             return mode
+        finally:
+            remote.unlink(missing_ok=True)
     g.download(url,target)
     try:
         ident=identity(url,target)
         validate(target)
-        remember(url,target,ident,time.time(),"full")
+        verified_at=time.time()
+        remember(url,target,ident,verified_at,"full")
+        if store:
+            save_backup(store,url,target,ident,verified_at)
     except (OSError,ValueError,RuntimeError,subprocess.CalledProcessError) as err:
         # A checksum-verified full extract can still be used by the original
         # producer. It is not eligible as a replication baseline.
         print("Full download verified; replication checkpoint unavailable:",url,str(err),flush=True)
     return "full"
+
+
+def save_backup(store,url,path,ident,verified_at):
+    try:
+        store.save(url,path,ident,verified_at)
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError) as err:
+        print("Optional durable backup unavailable:",url,str(err),flush=True)
