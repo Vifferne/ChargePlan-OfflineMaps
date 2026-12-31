@@ -177,22 +177,33 @@ ADMIN = {
     'fr': ('FRA','ADM1',13,'Etalab Open License 2.0'),
 }
 
+# The region registry and all five geometry editions passed the live preflight
+# on 2026-12-30. Do not follow a mutable /api/current pointer: it can change
+# the administrative level, license, or region IDs without warning. Road/map
+# extracts still update normally. Upgrade this pinned snapshot only after the
+# same coverage, identity and licensing checks have passed for every country.
+BOUNDARY_SNAPSHOT='1c423398df24ddf6e730b116567d2181c9782778d0459c3f3b76ca2f9f12b6bc'
+BOUNDARY_METADATA={
+    'it': ('ISTAT, National Institute of Statistics','http://www.istat.it/it/archivio/222527','https://www.istat.it/it/note-legali','2023'),
+    'es': ('Instituto Geografico Nacional','http://centrodedescargas.cnig.es/CentroDescargas/index.jsp','http://centrodedescargas.cnig.es/CentroDescargas/index.jsp#','2017'),
+    'pt': ('DG Territory','https://snig.dgterritorio.gov.pt/rndg/srv/por/catalog.search#/metadata/5e3debf1-6cde-4ff2-8301-a86799231907','https://opendatacommons.org/licenses/odbl/1-0/','2016'),
+    'pl': ('OpenStreetMap contributors, Wambacher','https://wambachers-osm.website/boundaries/','https://opendatacommons.org/licenses/odbl/1-0/','2017'),
+    'fr': ('Institut national de l’information géographique et forestière (IGN-F)','https://geoservices.ign.fr/adminexpress','https://geoservices.ign.fr/sites/default/files/2021-11/IGNF_ADMIN_EXPRESS_3-1.html','2022'),
+}
+
 def official_regions(c,national,features,country_id):
     import unicodedata
     from shapely.geometry import shape, mapping, MultiPoint, Point
     from shapely.ops import unary_union, voronoi_diagram
     iso,level,count,license_name=ADMIN[c]
-    api='https://www.geoboundaries.org/api/current/gbOpen/'+iso+'/'+level+'/'
+    source,source_url,license_url,year=BOUNDARY_METADATA[c]
+    u='https://www.geoboundaries.org/data/snapshots/'+BOUNDARY_SNAPSHOT+'/gbOpen/'+iso+'/'+level+'/geoBoundaries-'+iso+'-'+level+'_simplified.geojson'
     with tempfile.TemporaryDirectory() as td:
-        mpath=Path(td)/'metadata.json'; d.download(api,mpath); meta=json.loads(mpath.read_text())
-        if (meta.get('boundaryISO'),meta.get('boundaryType'),int(meta.get('admUnitCount',0)),meta.get('boundaryLicense'))!=(iso,level,count,license_name):
-            raise RuntimeError('Administrative boundary count or license changed: '+c)
-        u=meta['simplifiedGeometryGeoJSON']; parsed=urlparse(u)
-        if parsed.scheme!='https' or parsed.netloc!='www.geoboundaries.org' or '/gbOpen/'+iso+'/'+level+'/' not in parsed.path or not parsed.path.endswith('.geojson'):
-            raise RuntimeError('Unexpected boundary data source '+u)
         p=Path(td)/'boundaries.geojson'; d.download(u,p); boundary_sha=d.sha(p); rows=json.loads(p.read_text())['features']
     if len(rows)!=count: raise RuntimeError('Incomplete administrative geometry '+c)
-    attribution={'provider':'geoBoundaries gbOpen','source':meta['boundarySource'],'source_url':meta['boundarySourceURL'],'license':meta['boundaryLicense'],'license_url':meta.get('licenseSource'),'boundary_id':meta['boundaryID'],'year':meta['boundaryYearRepresented'],'download_url':u,'sha256':boundary_sha,'transformation':'Buffered administrative polygons; remaining national extract coverage assigned to nearest regional representative cell.'}
+    if any(f.get('properties',{}).get('shapeGroup')!=iso or f.get('properties',{}).get('shapeType')!=level for f in rows):
+        raise RuntimeError('Pinned boundary identity mismatch '+c)
+    attribution={'provider':'geoBoundaries gbOpen','source':source,'source_url':source_url,'license':license_name,'license_url':license_url,'boundary_id':iso+'-'+level+'@'+BOUNDARY_SNAPSHOT,'year':year,'snapshot':BOUNDARY_SNAPSHOT,'download_url':u,'sha256':boundary_sha,'transformation':'Buffered administrative polygons; remaining national extract coverage assigned to nearest regional representative cell.'}
     country_poly=shape(national['geometry']).buffer(0)
     extras={rid:shape(g).buffer(0) for rid,g in national.get('additional_geometries',{}).items()}
     official={}; names={}
