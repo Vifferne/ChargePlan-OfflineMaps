@@ -16,6 +16,11 @@ import time
 from datetime import timedelta
 from urllib.parse import urlparse
 
+# Make the CLI module available to the staging helper without reimporting
+# and reapplying the shared producer wrappers.
+if __name__ == '__main__':
+    sys.modules.setdefault('build', sys.modules[__name__])
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'germany'))
 import build_de as d
@@ -487,6 +492,12 @@ def prepare():
     restored=restored_plan()
     if restored is None and os.environ.get('GITHUB_RUN_ATTEMPT','1')=='1':
         restored=recover_recent_generation(c,done,rows)
+    staged=None
+    if restored is None and os.environ.get('GITHUB_RUN_ATTEMPT','1')=='1':
+        # The independent draft has no routing plan until the strict queue adopts it.
+        from staging import adopt
+        staged=adopt(c,rows)
+        if staged is not None: gen=staged['generation']
     if restored is not None:
         gen=json.loads(restored)['generation']
     if restored is not None:
@@ -513,12 +524,15 @@ def prepare():
         # Never construct a replacement plan for surviving partial output.
         # A fresh queue generation can be started if both immutable copies are lost.
         related=[r for r in rows if re.fullmatch(r'eu-'+c+r'(?:-all|-[a-z0-9-]+)-'+gen,r['tag_name'])]
-        if any(d.release_by_tag(r['tag_name'])['assets'] for r in related):
-            raise RuntimeError('No verified plan remains for existing generation assets; refusing to mix generations')
-        with tempfile.TemporaryDirectory() as td:
-            index=Path(td)/'index.json'; d.download(INDEX,index)
-            features=json.loads(index.read_text())['features']
-        national,regions=country_regions(c,features)
+        if staged is None:
+            if any(d.release_by_tag(r['tag_name'])['assets'] for r in related):
+                raise RuntimeError('No verified plan remains for existing generation assets; refusing to mix generations')
+            with tempfile.TemporaryDirectory() as td:
+                index=Path(td)/'index.json'; d.download(INDEX,index)
+                features=json.loads(index.read_text())['features']
+            national,regions=country_regions(c,features)
+        else:
+            national,regions=staged['national'],staged['regions']
         graph_regions={}; nations={}
         for old in ORDER:
             if old==c:
