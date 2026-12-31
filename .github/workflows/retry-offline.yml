@@ -54,7 +54,7 @@ jobs:
           MAX_ATTEMPTS = 6
           EUROPE = "build-europe.yml"
           IDLE_CHECK = 6 * 3600
-          EXHAUSTED_COOLDOWN = 12 * 3600
+          EXHAUSTED_COOLDOWN = 2 * 3600
           WATCH_BUDGET = 5 * 3600 + 25 * 60
           MAX_ACTIVE_AGE = 48 * 3600
           MAX_RETRY_AGE = 28 * 86400

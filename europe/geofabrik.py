@@ -20,6 +20,32 @@ def trusted(url):
     u = urlsplit(url)
     return u.scheme == "https" and u.netloc == HOST and not u.query and not u.fragment
 
+def approved_extract(requested, resolved):
+    """Allow only the same Geofabrik extract, including its canonical subdirectory."""
+    if not trusted(requested) or not trusted(resolved):
+        return False
+    source = urlsplit(requested).path
+    actual = urlsplit(resolved).path
+    parent, name = source.rsplit("/", 1)
+    match = re.fullmatch(r"([a-z0-9-]+)-(latest|[0-9]{6})\.osm\.pbf", name)
+    if not match:
+        return False
+    slug, version = match.groups()
+    parents = {parent}
+    if parent.endswith("/" + slug):
+        parents.add(parent.rsplit("/", 1)[0])
+    else:
+        parents.add(parent + "/" + slug)
+    dest_parent, dest_name = actual.rsplit("/", 1)
+    if dest_parent not in parents:
+        return False
+    if version != "latest":
+        return dest_name == name
+    return bool(re.fullmatch(re.escape(slug) + r"-(latest|[0-9]{6})\.osm\.pbf", dest_name))
+
+def dated_extract(url):
+    return bool(url and re.search(r"-[0-9]{6}\.osm\.pbf$", url))
+
 def digest(path, algorithm="sha256"):
     with path.open("rb") as f:
         return hashlib.file_digest(f, algorithm).hexdigest()
@@ -69,6 +95,8 @@ def cached(url, pinned=None, md5=None):
         if not 0 <= age <= (PBF_MAX_AGE if url.endswith(".osm.pbf") else META_MAX_AGE):
             return None
         if m["url"] != url or not trusted(m["resolved_url"]) or data.stat().st_size != m["bytes"]:
+            return None
+        if url.endswith(".osm.pbf") and not approved_extract(url, m["resolved_url"]):
             return None
         if pinned is not None and m["resolved_url"] != pinned:
             return None
@@ -133,14 +161,13 @@ def download(url, target):
             if delay:
                 time.sleep(delay)
             try:
-                if large and pinned is None:
+                if large and not dated_extract(pinned):
                     # Geofabrik publishes dated files, and redirects latest to them.
                     # Resume only a dated, checksum-verified identity.
                     resolved = transfer(url, None, family, head=True)
-                    if resolved != url and not re.fullmatch(re.escape(url.removesuffix("-latest.osm.pbf")) + r"-\d{6}\.osm\.pbf", resolved):
-                        raise ValueError("Unrecognized Geofabrik extract redirect")
-                    if resolved.rsplit("/", 1)[0] != url.rsplit("/", 1)[0]:
-                        raise ValueError("Geofabrik extract directory changed")
+                    if not approved_extract(url, resolved):
+                        raise ValueError("Unrecognized Geofabrik extract redirect: " + url + " -> " + resolved)
+                    print("Geofabrik resolved extract:", url, "->", resolved, flush=True)
                     transfer(resolved + ".md5", checksum, family)
                     token = checksum.read_text().split()[0].lower()
                     if not re.fullmatch(r"[a-f0-9]{32}", token):
@@ -152,7 +179,7 @@ def download(url, target):
                         partial.replace(target)
                         print("Geofabrik verified cached snapshot:", url, flush=True)
                         return
-                resume = bool(large and pinned != url and partial.exists() and partial.stat().st_size)
+                resume = bool(large and dated_extract(pinned) and partial.exists() and partial.stat().st_size)
                 if not resume:
                     partial.unlink(missing_ok=True)
                 resolved = transfer(pinned or url, partial, family, resume=resume, large=large)

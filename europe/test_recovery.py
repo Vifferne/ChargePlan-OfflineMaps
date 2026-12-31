@@ -46,3 +46,23 @@ with tempfile.TemporaryDirectory() as td:
         except RuntimeError:pass
         else:raise AssertionError('Conflicting retry plans accepted')
 print('PASS: artifact recovery, missing draft recreation, immutable worker plan, asset-ID read, bad checksum, conflicting plans')
+
+# Every region appears exactly once, batches stay bounded and share one source.
+regions={f'it-{i:02}':{'source':'https://download.geofabrik.de/europe/italy-latest.osm.pbf','extract':True} for i in range(20)}
+groups=b.region_batches(regions)
+assert len(groups)==7
+assert sorted(r for g in groups for r in g['regions'])==sorted(regions)
+assert all(1<=len(g['regions'])<=3 for g in groups)
+with tempfile.TemporaryDirectory() as td:
+    root=Path(td); folder=root/'shared'; first=root/'one'; second=root/'two'; third=root/'three'
+    def verified_download(url,path): path.write_bytes(b'checked source bytes')
+    with patch.object(b.geofabrik,'download',side_effect=verified_download) as fetch:
+        url=regions['it-00']['source']
+        b.shared_parent(url,first,folder)
+        b.shared_parent(url,second,folder)
+        assert fetch.call_count==1 and first.read_bytes()==second.read_bytes()
+        first.unlink(); second.unlink()
+        next(folder.glob('*.pbf')).write_bytes(b'corrupt')
+        b.shared_parent(url,third,folder)
+        assert fetch.call_count==2 and third.read_bytes()==b'checked source bytes'
+print('PASS: bounded 20-region batches, verified parent reuse and corruption recovery')

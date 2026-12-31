@@ -56,6 +56,41 @@ class Recovery(unittest.TestCase):
             g.download(BASE,self.target)
         self.assertEqual(self.target.read_bytes(),DATA)
 
+    def test_canonical_nested_extract_and_wrong_directory(self):
+        nested = BASE.replace('/austria-', '/austria/austria-')
+        dated = nested.replace('-latest','-261230')
+        self.assertTrue(g.approved_extract(BASE,dated))
+        self.assertTrue(g.approved_extract(nested,DATED))
+        self.assertTrue(g.approved_extract(BASE,nested))
+        self.assertFalse(g.approved_extract(BASE,dated.replace('/austria/','/italy/')))
+        self.assertFalse(g.approved_extract(BASE,dated.replace('download.geofabrik.de','other.example')))
+        self.assertFalse(g.approved_extract(DATED,dated.replace('261230','261231')))
+        def fetch(url,target,family="",head=False,resume=False,large=False):
+            if head: return dated
+            if url.endswith(".md5"): target.write_text(MD5+"  source.osm.pbf")
+            else: target.write_bytes(DATA)
+            return url
+        with patch.object(g,"transfer",fetch):
+            g.download(BASE,self.target)
+        self.assertEqual(self.target.read_bytes(),DATA)
+
+    def test_mutable_canonical_alias_not_resumed(self):
+        alias=BASE.replace('/austria-', '/austria/austria-')
+        payloads=[]
+        def fetch(url,target,family="",head=False,resume=False,large=False):
+            if head: return alias
+            if url.endswith(".md5"): target.write_text(MD5+"  source.osm.pbf")
+            else:
+                payloads.append(resume)
+                if len(payloads)==1:
+                    target.write_bytes(DATA[:5])
+                    raise subprocess.CalledProcessError(18,["curl",url])
+                target.write_bytes(DATA)
+            return url
+        with patch.object(g,"transfer",fetch): g.download(BASE,self.target)
+        self.assertEqual(payloads,[False,False])
+        self.assertEqual(self.target.read_bytes(),DATA)
+
     def test_wrong_payload_is_not_published_or_cached(self):
         def corrupt(url,target,family,resume):
             target.write_bytes(DATA+b"wrong")

@@ -25,9 +25,63 @@ import geofabrik
 _original_download = d.download
 def download_source(url, path):
     if geofabrik.trusted(url):
+        if path.name == 'parent.osm.pbf' and os.environ.get('GEOFABRIK_SHARED_PBF_DIR'):
+            return shared_parent(url, path, Path(os.environ['GEOFABRIK_SHARED_PBF_DIR']))
         return geofabrik.download(url, path)
     return _original_download(url, path)
 d.download = download_source
+
+def shared_parent(url, path, folder):
+    # This directory belongs to a single runner and batch, not a cross-run
+    # mutable cache. Reuse only exactly the already verified source bytes.
+    folder.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(url.encode()).hexdigest()
+    data, proof = folder/(key+'.pbf'), folder/(key+'.sha256')
+    if not data.exists() or not proof.exists() or geofabrik.digest(data) != proof.read_text().strip():
+        data.unlink(missing_ok=True)
+        proof.unlink(missing_ok=True)
+        geofabrik.download(url, data)
+        proof.write_text(geofabrik.digest(data)+'\n')
+    else:
+        print('Reusing verified national extract for region:', url, flush=True)
+    geofabrik.link_or_copy(data, path)
+
+def region_batches(regions):
+    # Bounded batches by exact parent URL; independent sources stay separate.
+    sources = {}
+    groups = []
+    for rid,cfg in sorted(regions.items()):
+        if cfg.get('extract'):
+            sources.setdefault(cfg['source'], []).append(rid)
+        else:
+            groups.append([rid])
+    for ids in sources.values():
+        groups.extend(ids[i:i+3] for i in range(0,len(ids),3))
+    return [{'id': ids[0], 'regions': ids} for ids in groups]
+
+def map_batch(c,gen,regions):
+    plan=configure(c,gen)
+    if not isinstance(regions,list) or not regions or len(regions)>3 or len(set(regions))!=len(regions):
+        raise RuntimeError('Invalid regional batch')
+    if regions not in [g['regions'] for g in region_batches(plan['regions'])]:
+        raise RuntimeError('Batch does not match immutable plan')
+    failures=[]
+    with tempfile.TemporaryDirectory(prefix='verified-parent-',dir=ROOT) as td:
+        env={**os.environ,'GEOFABRIK_SHARED_PBF_DIR':td}
+        for rid in regions:
+            # One process per region keeps the original build and its globals isolated.
+            # Remove only this runner's temporary work after each attempt.
+            try:
+                subprocess.run([sys.executable,__file__,'map',c,gen,rid],env=env,check=True)
+            except subprocess.CalledProcessError:
+                failures.append(rid)
+            finally:
+                for folder in (d.WORK,d.DIST):
+                    if folder.exists():
+                        shutil.rmtree(folder)
+    if failures:
+        raise RuntimeError('Regional batch incomplete: '+', '.join(failures))
+
 
 # Order is a production contract, not the order of the GitHub Releases UI.
 # split countries require a verified subdivision set; fail closed otherwise.
@@ -445,7 +499,7 @@ def prepare():
     if read_release_asset(t,PLAN_NAME)!=raw:
         raise RuntimeError('Production plan release copy does not match staged plan')
     if plan['country']!=c or plan['generation']!=gen: raise RuntimeError('Plan mismatch')
-    output(due='true',country=c,generation=gen,plan_sha256=digest,artifact='chargeplan-plan-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ.get('GITHUB_RUN_ATTEMPT','1'),matrix=json.dumps(sorted(plan['regions']),separators=(',',':')))
+    output(due='true',country=c,generation=gen,plan_sha256=digest,artifact='chargeplan-plan-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ.get('GITHUB_RUN_ATTEMPT','1'),matrix=json.dumps(region_batches(plan['regions']),separators=(',',':')))
     print('Selected country:',c,'regions:',list(plan['regions']),'graph countries:',list(plan['nations']),flush=True)
 
 def configure(c,gen):
@@ -748,12 +802,13 @@ def preflight():
     if failures: raise RuntimeError('Regional registry checks failed: '+'; '.join(failures))
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['prepare','map','routing','publish','preflight']); p.add_argument('country',nargs='?'); p.add_argument('generation',nargs='?'); p.add_argument('region',nargs='?'); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('mode',choices=['prepare','map','map-batch','routing','publish','preflight']); p.add_argument('country',nargs='?'); p.add_argument('generation',nargs='?'); p.add_argument('region',nargs='?'); a=p.parse_args()
     if a.mode=='prepare': prepare()
     elif a.mode=='preflight': preflight()
     else:
         if a.country not in COUNTRY or not re.fullmatch(r'\d+-\d+',a.generation or ''): raise RuntimeError('Invalid production identity')
         if a.mode=='map': maps(a.country,a.generation,a.region)
+        elif a.mode=='map-batch': map_batch(a.country,a.generation,json.loads(a.region))
         elif a.mode=='routing': routing(a.country,a.generation)
         else: publish(a.country,a.generation)
 
