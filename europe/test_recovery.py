@@ -1,0 +1,48 @@
+import datetime as dt, hashlib, json, os, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, str(Path.cwd()/'europe'))
+import build as b
+c='at'; gen='42-1'; tag=b.marker(c,gen)
+region={'id':c,'name':'Austria','source':'https://download.geofabrik.de/europe/austria-latest.osm.pbf'}
+plan={'schema_version':1,'country':c,'generation':gen,'created_at':'2026-12-30T00:00:00Z','national':region,'regions':{c:region},'nations':{c:region},'graph_regions':{c:region}}
+raw=(json.dumps(plan,ensure_ascii=False,indent=2)+'\n').encode(); digest=hashlib.sha256(raw).hexdigest()
+assert b.check_plan_bytes(raw,digest,c,gen)==plan
+for data,checksum,cc,gg in [(raw+b'x',digest,c,gen),(raw,digest,'it',gen),(raw,digest,c,'99-1')]:
+    try:b.check_plan_bytes(data,checksum,cc,gg)
+    except RuntimeError:pass
+    else:raise AssertionError('Corrupt/incorrect plan accepted')
+asset={'id':123,'name':b.PLAN_NAME,'state':'uploaded','size':len(raw),'digest':'sha256:'+digest}
+release={'tag_name':tag,'id':12,'draft':True,'assets':[asset]}
+with patch.object(b.d,'release_by_tag',return_value=release), patch.object(b.subprocess,'check_output',return_value=raw) as cmd:
+    assert b.read_release_asset(tag,b.PLAN_NAME)==raw
+    assert cmd.call_args.args[0]==['gh','api',f'repos/{b.d.REPO}/releases/assets/123','-H','Accept: application/octet-stream']
+with patch.object(b.d,'release_by_tag',return_value=release), patch.object(b.subprocess,'check_output',return_value=b'wrong'),patch.object(b.time,'sleep'):
+    try:b.read_release_asset(tag,b.PLAN_NAME)
+    except RuntimeError:pass
+    else:raise AssertionError('Unverified asset accepted')
+with tempfile.TemporaryDirectory() as td:
+    td=Path(td); saved=td/'restored'/'chargeplan-plan-42-1'; saved.mkdir(parents=True)
+    (saved/b.PLAN_NAME).write_bytes(raw); (saved/'plan.sha256').write_text(digest+'\n')
+    fake_releases=[{'tag_name':'de-all-1-1','draft':False,'prerelease':False,'published_at':'2026-12-29T00:00:00Z'}]
+    draft={'tag_name':tag,'draft':True,'prerelease':False,'published_at':None,'assets':[]}
+    def create(t,title):
+        assert t==tag; fake_releases.append(draft)
+    def upload(t,*paths):
+        assert t==tag and paths[0].read_bytes()==raw; draft['assets']=[asset]
+    def bytag(t):return next(r for r in fake_releases if r['tag_name']==t)
+    out=td/'outputs'
+    with patch.object(b,'PLAN_DIR',td/'stage'),patch.object(b,'RESTORED_DIR',td/'restored'),patch.object(b.d,'releases',lambda:fake_releases.copy()),patch.object(b,'create_draft',create),patch.object(b.d,'release_by_tag',bytag),patch.object(b.d,'upload',upload),patch.object(b,'read_release_asset',lambda *a:raw),patch.dict(os.environ,{'GITHUB_RUN_ID':'42','GITHUB_RUN_ATTEMPT':'2','GITHUB_OUTPUT':str(out)}):
+        assert b.restored_plan(gen)==raw
+        b.prepare()
+        assert (b.PLAN_DIR/b.PLAN_NAME).read_bytes()==raw
+        assert 'plan_sha256='+digest in out.read_text() and 'artifact=chargeplan-plan-42-2' in out.read_text()
+        assert tag==fake_releases[-1]['tag_name']
+        with patch.dict(os.environ,{'PLAN_SHA256':digest}),patch.object(b,'checked_json',side_effect=AssertionError('worker must not read plan from release')):
+            assert b.configure(c,gen)==plan
+        other=td/'restored'/'chargeplan-plan-42-2'; other.mkdir()
+        different=raw.replace(b'Austria',b'Oesterreich');(other/b.PLAN_NAME).write_bytes(different);(other/'plan.sha256').write_text(hashlib.sha256(different).hexdigest())
+        try:b.restored_plan(gen)
+        except RuntimeError:pass
+        else:raise AssertionError('Conflicting retry plans accepted')
+print('PASS: artifact recovery, missing draft recreation, immutable worker plan, asset-ID read, bad checksum, conflicting plans')
