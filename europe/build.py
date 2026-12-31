@@ -19,6 +19,15 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'germany'))
 import build_de as d
+import geofabrik
+
+# Geofabrik resilience is shared by every country in the European queue.
+_original_download = d.download
+def download_source(url, path):
+    if geofabrik.trusted(url):
+        return geofabrik.download(url, path)
+    return _original_download(url, path)
+d.download = download_source
 
 # Order is a production contract, not the order of the GitHub Releases UI.
 # split countries require a verified subdivision set; fail closed otherwise.
@@ -747,4 +756,5 @@ if __name__=='__main__':
         if a.mode=='map': maps(a.country,a.generation,a.region)
         elif a.mode=='routing': routing(a.country,a.generation)
         else: publish(a.country,a.generation)
+
 

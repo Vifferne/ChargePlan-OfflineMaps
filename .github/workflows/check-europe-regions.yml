@@ -22,8 +22,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Restore verified Geofabrik backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/metadata
+          key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: |
+            geofabrik-v1-metadata-
       - name: Compile and verify each country and all administrative regions
         run: |
           python -m pip install --only-binary=:all: shapely==2.1.2
           python -m py_compile europe/build.py germany/build_de.py
+          python europe/test_geofabrik.py
           python europe/build.py preflight
+
+      - name: Preserve verified Geofabrik backup even if production fails
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/metadata
+          key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+

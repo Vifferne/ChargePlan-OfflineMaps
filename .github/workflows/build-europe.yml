@@ -36,6 +36,7 @@ jobs:
           python -m pip install --only-binary=:all: shapely==2.1.2
           python -m py_compile europe/build.py germany/build_de.py
           python europe/test_recovery.py
+          python europe/test_geofabrik.py
           python - <<'PY'
           import sys, datetime as dt
           sys.path.insert(0,'europe')
@@ -60,6 +61,14 @@ jobs:
           pattern: chargeplan-plan-${{ github.run_id }}-*
           path: restored-plans
           merge-multiple: false
+      - name: Restore verified Geofabrik backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/metadata
+          key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          restore-keys: |
+            geofabrik-v1-metadata-
       - name: Select next verified generation
         id: plan
         env:
@@ -74,6 +83,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           overwrite: false
+      - name: Preserve verified Geofabrik backup even if production fails
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/metadata
+          key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
   map_search:
     needs: prepare
     if: needs.prepare.outputs.due == 'true'
@@ -126,8 +142,23 @@ jobs:
           python -m pip install --only-binary=:all: -r requirements.txt
           df -h .
           free -h
+      - name: Restore verified Geofabrik backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/pbf
+          key: geofabrik-v1-pbf-map-${{ matrix.region }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            geofabrik-v1-pbf-map-${{ matrix.region }}-
       - name: Build or reuse verified independent region
         run: python europe/build.py map "$COUNTRY" "$GENERATION" "$REGION"
+      - name: Preserve verified Geofabrik backup even if production fails
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/pbf
+          key: geofabrik-v1-pbf-map-${{ matrix.region }}-${{ github.run_id }}-${{ github.run_attempt }}
   routing:
     needs: prepare
     if: needs.prepare.outputs.due == 'true'
@@ -173,8 +204,23 @@ jobs:
           if [ "$(df -PB1 . | awk 'NR==2 {print $4}')" -gt 64424509440 ]; then
             sudo fallocate -l 12G /mnt/chargeplan-swap && sudo chmod 600 /mnt/chargeplan-swap && sudo mkswap /mnt/chargeplan-swap && sudo swapon /mnt/chargeplan-swap || echo 'Extra swap unavailable; using runner defaults'
           fi
+      - name: Restore verified Geofabrik backup
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/pbf
+          key: geofabrik-v1-pbf-routing-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            geofabrik-v1-pbf-routing-
       - name: Build or reuse same-snapshot compatible graph and test routes
         run: python europe/build.py routing "$COUNTRY" "$GENERATION"
+      - name: Preserve verified Geofabrik backup even if production fails
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .geofabrik-cache/pbf
+          key: geofabrik-v1-pbf-routing-${{ github.run_id }}-${{ github.run_attempt }}
   publish:
     needs: [prepare, map_search, routing]
     if: needs.prepare.outputs.due == 'true'
@@ -215,4 +261,5 @@ jobs:
         run: python europe/build.py publish "$COUNTRY" "$GENERATION"
       - name: Automatically advance ordered country queue
         run: gh workflow run build-europe.yml --repo "$GITHUB_REPOSITORY" --ref main
+
 
