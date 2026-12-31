@@ -95,9 +95,9 @@ jobs:
     if: needs.prepare.outputs.due == 'true'
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 5
       matrix:
-        region: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+        group: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     permissions:
@@ -106,7 +106,7 @@ jobs:
       COUNTRY: ${{ needs.prepare.outputs.country }}
       GENERATION: ${{ needs.prepare.outputs.generation }}
       PLAN_SHA256: ${{ needs.prepare.outputs.plan_sha256 }}
-      REGION: ${{ matrix.region }}
+      REGIONS: ${{ toJSON(matrix.group.regions) }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -147,18 +147,18 @@ jobs:
         continue-on-error: true
         with:
           path: .geofabrik-cache/pbf
-          key: geofabrik-v1-pbf-map-${{ matrix.region }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: geofabrik-v1-pbf-map-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            geofabrik-v1-pbf-map-${{ matrix.region }}-
-      - name: Build or reuse verified independent region
-        run: python europe/build.py map "$COUNTRY" "$GENERATION" "$REGION"
+            geofabrik-v1-pbf-map-${{ matrix.group.id }}-
+      - name: Build or reuse verified independent regional batch
+        run: python europe/build.py map-batch "$COUNTRY" "$GENERATION" "$REGIONS"
       - name: Preserve verified Geofabrik backup even if production fails
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
           path: .geofabrik-cache/pbf
-          key: geofabrik-v1-pbf-map-${{ matrix.region }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: geofabrik-v1-pbf-map-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
   routing:
     needs: prepare
     if: needs.prepare.outputs.due == 'true'
