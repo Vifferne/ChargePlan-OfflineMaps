@@ -1,6 +1,11 @@
 name: Build shared European road graph
 on:
   workflow_dispatch:
+    inputs:
+      reuse_run:
+        description: Publish the finished calculation from this earlier run ID
+        type: string
+        default: ''
   schedule:
     - cron: '23 21 * * *'
 permissions:
@@ -12,8 +17,13 @@ env:
   GH_TOKEN: ${{ github.token }}
 jobs:
   plan:
+    if: inputs.reuse_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      MONTHLY_SOURCE: download
     outputs:
       due: ${{ steps.plan.outputs.due }}
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -47,6 +57,10 @@ jobs:
         source: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 340
+    permissions:
+      contents: write
+    env:
+      MONTHLY_SOURCE: download
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,10 +130,12 @@ jobs:
           overwrite: true
   publish:
     needs: graph
+    if: ${{ !cancelled() && (needs.graph.result == 'success' || inputs.reuse_run != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,5 +147,9 @@ jobs:
         with:
           name: graph-pack
           path: graph-pack
+          run-id: ${{ inputs.reuse_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Upload separately so a retry never recalculates the graph
         run: python europe/shared_graph.py publish
+      - name: Let every prepared country continue immediately
+        run: gh workflow run build-europe.yml --repo "$GITHUB_REPOSITORY" --ref main

@@ -67,7 +67,7 @@ class SharedGraphTest(unittest.TestCase):
               patch.object(b.d, "release_by_tag", lambda t: source if t.startswith("graph") else draft),
               patch.object(b, "checked_json", lambda t, n: copy.deepcopy(index if "index" in n else report)),
               patch.object(s.transport, "check_draft_id", lambda r: 2), patch.object(s, "upload", upload),
-              patch.object(b.d, "upload", put), patch.object(s, "progress", lambda *_: None), patch.object(s.subprocess, "run", fetch),
+              patch.object(b.d, "upload", put), patch.object(s.subprocess, "run", fetch),
               patch.object(b.d, "sha", lambda p: "a"*64), patch.object(b.d, "tag", lambda r: "eu-se-all-5-1")):
             ok = s.adopt(dict(regions=dict(se={})), "se", "5-1")
             if ok:
@@ -92,6 +92,12 @@ class SharedGraphTest(unittest.TestCase):
               patch.object(b, "wait_release", lambda t: None), patch.dict("os.environ", GITHUB_SHA="0"*40)):
             b.create_draft("eu-fi-all-1-1", "x")
         self.assertEqual(calls[0][calls[0].index("--target")+1], "main")
+
+    def test_drafts_are_never_edited_during_production(self):
+        # Five Sweden builds were lost because a progress note renamed the draft.
+        for f in Path(b.__file__).parent.glob("*.py"):
+            if not f.name.startswith("test_"):
+                self.assertNotIn("PATCH", f.read_text(), f.name)
 
     def test_coverage_check_is_strict(self):
         with self.assertRaises(RuntimeError):

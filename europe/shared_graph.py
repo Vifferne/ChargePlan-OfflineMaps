@@ -378,19 +378,6 @@ def publish():
 
 # --- Used by the ordinary country producer --------------------------------
 
-def progress(release, done, total):
-    """Optional live count for the cockpit, in the existing draft format."""
-    if not os.environ.get("GITHUB_RUN_ID"):
-        return
-    data = dict(run=os.environ["GITHUB_RUN_ID"], attempt=os.environ.get("GITHUB_RUN_ATTEMPT", "1"), done=done, total=total)
-    note = (release.get("body") or "").split("<!-- cp-progress ")[0].rstrip() + "\n\n<!-- cp-progress " + json.dumps(data) + " -->"
-    try:
-        subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{d.REPO}/releases/{int(release['id'])}", "-f", "body=" + note],
-                       stdout=subprocess.DEVNULL, check=False, timeout=30)
-    except (OSError, subprocess.SubprocessError) as err:
-        print("Optional progress update unavailable:", err, flush=True)
-
-
 def adopt(plan, c, gen):
     """Give one country its own verified copy of the parts it needs."""
     row = find(d.releases(), d.now())
@@ -441,7 +428,6 @@ def adopt(plan, c, gen):
         for n, _ in enumerate(pool.map(copy, mine), 1):
             if n % 10 == 0 or n == len(mine):
                 print(f"Routing transport: {n}/{len(mine)} verified parts", flush=True)
-                progress(release, n, len(mine))
     b.verify_parts(mine)
     with tempfile.TemporaryDirectory(dir=ROOT) as td:
         for name, obj in (("routing-index.json", index), ("validation.json", report)):

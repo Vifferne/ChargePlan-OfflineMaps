@@ -234,7 +234,6 @@ def create_chunks(tiles, groups, hashes, memberships, graph_id, folder, tag):
     items = [None] * len(jobs)
     workers = 2 if shutil.disk_usage(folder).free > 8 * 1024**3 else 1
     completed = 0
-    last_report = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(make_part, job, tiles, hashes, folder, tag, existing, previous, current): i
                    for i, job in enumerate(jobs)}
@@ -242,21 +241,9 @@ def create_chunks(tiles, groups, hashes, memberships, graph_id, folder, tag):
             for future in as_completed(futures):
                 items[futures[future]] = future.result()
                 completed += 1
+                # Progress belongs in the log. Editing a draft release without repeating
+                # its tag makes GitHub rename it to untagged-*, and every later upload fails.
                 print(f"Routing transport: {completed}/{len(jobs)} verified parts", flush=True)
-                if time.monotonic() - last_report >= 60 or completed == len(jobs):
-                    run_id = os.environ.get("GITHUB_RUN_ID")
-                    if run_id:
-                        note = current.get("body") or ""
-                        note = note.split("<!-- cp-progress ")[0].rstrip()
-                        data = dict(run=run_id, attempt=os.environ.get("GITHUB_RUN_ATTEMPT","1"),
-                                    done=completed, total=len(jobs))
-                        note += "\n\n<!-- cp-progress " + json.dumps(data) + " -->"
-                        try:
-                            subprocess.run(["gh","api","--method","PATCH",f"repos/{d.REPO}/releases/{current['id']}",
-                                            "-f","body="+note],stdout=subprocess.DEVNULL,check=False,timeout=30)
-                        except (OSError, subprocess.SubprocessError) as err:
-                            print("Optional progress update unavailable:", err, flush=True)
-                    last_report = time.monotonic()
         except BaseException:
             for future in futures:
                 future.cancel()
