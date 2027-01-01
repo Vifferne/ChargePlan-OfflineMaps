@@ -2,7 +2,7 @@
 
 This pipeline produces all sixteen German states, one complete Germany download.
 
-The build checks daily for the 14-day refresh interval. Cleanup is hourly and
+The build checks daily for the 30-day refresh interval. Cleanup is hourly and
 only removes superseded published generations once the new aggregate and all
 referenced manifests/assets are verified and the new generation is 24 hours old.
 A failed build leaves the previous complete releases intact.

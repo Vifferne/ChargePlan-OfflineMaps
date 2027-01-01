@@ -9,6 +9,7 @@ on:
     workflows:
       - Build all Germany offline regions
       - Build European offline countries
+      - Prepare European country maps
       - Check all European offline region sources
       - Build Denmark offline package
       - Build Schleswig-Holstein offline package and compatible routing
@@ -41,6 +42,7 @@ jobs:
           import json
           import math
           import os
+          import re
           import subprocess
           import time
           
@@ -53,7 +55,10 @@ jobs:
           )
           MAX_ATTEMPTS = 6
           EUROPE = "build-europe.yml"
+          STAGE = "prepare-europe-country.yml"
           IDLE_CHECK = 6 * 3600
+          ADVANCE_CHECK = 15 * 60
+          CANCELLED_COOLDOWN = 15 * 60
           EXHAUSTED_COOLDOWN = 2 * 3600
           WATCH_BUDGET = 5 * 3600 + 25 * 60
           MAX_ACTIVE_AGE = 48 * 3600
@@ -93,6 +98,17 @@ jobs:
               runs = body.get("workflow_runs", [])
               return runs[0] if runs else None
           
+          def stage_latest():
+              # Independent stages run per country, not as one serial workflow.
+              # Follow the latest run for each exact country name reported by GitHub.
+              body = json.loads(api(f"repos/{repo}/actions/workflows/{STAGE}/runs?branch=main&per_page=100"))
+              per_country = {}
+              for r in body.get("workflow_runs", []):
+                  m = re.fullmatch(r"Prepare maps · ([a-z]{2})", r.get("display_title", ""))
+                  if m:
+                      per_country.setdefault(m[1], r)
+              return per_country
+
           def main():
               deadline = time.monotonic() + WATCH_BUDGET
               previous = {}
@@ -104,26 +120,40 @@ jobs:
                   now = dt.datetime.now(UTC)
                   outstanding = []
                   fatal = []
-                  for wf in workflows:
+                  targets = [(wf, wf, None) for wf in workflows]
+                  stage_runs = {}
+                  try:
+                      stage_runs = stage_latest()
+                      api_errors.pop(STAGE, None)
+                      targets.extend((STAGE, STAGE + ":" + cc, r) for cc, r in stage_runs.items())
+                  except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+                      count = api_errors.get(STAGE, 0) + 1
+                      api_errors[STAGE] = count
+                      print(f"{STAGE}: API error {count}/5: {exc}", flush=True)
+                      if count >= 5:
+                          fatal.append(STAGE)
+                      else:
+                          outstanding.append(60)
+                  for wf, watch_key, observed_run in targets:
                       try:
-                          r = latest(wf)
+                          r = observed_run if observed_run is not None else latest(wf)
                           if r is None:
                               if wf == EUROPE and time.monotonic() - submitted.get((wf, "first"), -1000000) >= 180:
                                   print("No Europe run: starting ordered production", flush=True)
                                   api(f"repos/{repo}/actions/workflows/{wf}/dispatches", "--method", "POST", "-f", "ref=main")
                                   submitted[(wf, "first")] = time.monotonic()
                                   outstanding.append(30)
-                              previous.pop(wf, None)
-                              api_errors.pop(wf, None)
+                              previous.pop(watch_key, None)
+                              api_errors.pop(watch_key, None)
                               continue
                           state, delay = classify(r, now)
                           attempt = int(r["run_attempt"])
                           key = (int(r["id"]), attempt)
                           marker = (key, state, r["status"], r.get("conclusion"))
-                          if previous.get(wf) != marker:
+                          if previous.get(watch_key) != marker:
                               print(f"{wf}: run {key[0]} attempt {attempt}: {state}"
                                     + (f" ({delay}s)" if state == "backoff" else ""), flush=True)
-                              previous[wf] = marker
+                              previous[watch_key] = marker
                           if state == "retry":
                               last_post = submitted.get(key)
                               if last_post is not None and time.monotonic() - last_post < 180:
@@ -140,6 +170,9 @@ jobs:
                                       "--method", "POST")
                                   submitted[key] = time.monotonic()
                                   outstanding.append(30)
+                          elif state == "old-active":
+                              print(f"::warning::{wf}: active for over 48h; monitoring without cancellation", flush=True)
+                              outstanding.append(60)
                           elif state in {"active", "backoff"}:
                               outstanding.append(min(60, max(1, delay)))
                           elif wf == EUROPE and r["status"] == "completed":
@@ -148,8 +181,19 @@ jobs:
                               # abandon the first missing country; prepare selects it again.
                               elapsed = (now - stamp(r["updated_at"])).total_seconds()
                               idle = r.get("conclusion") == "success" and elapsed >= IDLE_CHECK
+                              manual_ready = any(s.get("status") == "completed" and s.get("conclusion") == "success"
+                                                 and stamp(s["updated_at"]) > stamp(r["updated_at"])
+                                                 for s in stage_runs.values())
+                              if r.get("conclusion") == "success" and manual_ready:
+                                  idle = True
                               exhausted = state in {"ceiling", "old"} and r.get("conclusion") in {"failure", "timed_out", "startup_failure"} and elapsed >= EXHAUSTED_COOLDOWN
-                              if idle or exhausted:
+                              cancelled = r.get("conclusion") == "cancelled" and elapsed >= CANCELLED_COOLDOWN
+                              # If publication succeeded but its next-country dispatch was lost,
+                              # do not leave the queue idle for another six hours.
+                              if r.get("conclusion") == "success" and ADVANCE_CHECK <= elapsed < IDLE_CHECK:
+                                  jobs = json.loads(api(f"repos/{repo}/actions/runs/{key[0]}/jobs?per_page=100")).get("jobs", [])
+                                  idle = idle or any(j.get("name") == "publish" and j.get("conclusion") == "success" for j in jobs)
+                              if idle or exhausted or cancelled:
                                   dispatch_key = (wf, key, "dispatch")
                                   if time.monotonic() - submitted.get(dispatch_key, -1000000) >= 180:
                                       print(f"{wf}: dispatching fresh queue check; exhausted={exhausted}", flush=True)
@@ -157,12 +201,12 @@ jobs:
                                       submitted[dispatch_key] = time.monotonic()
                                   outstanding.append(30)
                               elif state == "ceiling":
-                                  print(f"::warning::Europe failed {attempt} attempts; retry cycle restarts after 12h; no country skipped", flush=True)
-                          api_errors.pop(wf, None)
+                                  print(f"::warning::Europe failed {attempt} attempts; retry cycle restarts after 2h; no country skipped", flush=True)
+                          api_errors.pop(watch_key, None)
                       except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
                               ValueError, KeyError) as exc:
-                          count = api_errors.get(wf, 0) + 1
-                          api_errors[wf] = count
+                          count = api_errors.get(watch_key, 0) + 1
+                          api_errors[watch_key] = count
                           print(f"{wf}: API error {count}/5: {exc}", flush=True)
                           if count >= 5:
                               fatal.append(wf)

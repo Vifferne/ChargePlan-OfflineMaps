@@ -178,11 +178,30 @@ def completed(releases):
         if rows: out[c] = max(rows, key=lambda r:d.date(r['published_at']))
     return out
 
-def choose(done, now):
+def choose(done, now, requested=()):
+    # Finish the initial coverage before refreshing already published countries.
     for c in ORDER:
         if c not in done: return c
-    due = [c for c in ORDER if now-d.date(done[c]['published_at']) >= timedelta(days=14)]
+    # A user-requested preparation can trigger an early update after initial coverage.
+    for c in requested:
+        if c in ORDER: return c
+    due = [c for c in ORDER if now-d.date(done[c]['published_at']) >= timedelta(days=30)]
     return min(due,key=lambda c:d.date(done[c]['published_at'])) if due else None
+
+def requested_updates(done, rows, now):
+    """Distinguish manual ready drafts from normal production and old preparations."""
+    requests = []
+    for r in rows:
+        m = re.fullmatch(r'eu-([a-z]{2})-all-(\d+-\d+)',r.get('tag_name',''))
+        if not m or not r.get('draft') or not r.get('created_at'): continue
+        c = m[1]
+        if c not in done: continue
+        created = d.date(r['created_at'])
+        if not d.date(done[c]['published_at']) < created <= now: continue
+        assets = {a.get('name') for a in r.get('assets',[]) if a.get('state')=='uploaded'}
+        if {'map-preparation-plan.json','map-preparation-ready.json'} <= assets:
+            requests.append((created,c))
+    return list(dict.fromkeys(c for _,c in sorted(requests)))
 
 def wait_release(tag):
     # New draft releases are eventually consistent in GitHub list/download APIs.
@@ -511,7 +530,8 @@ def prepare():
                     if tag!=region_tag(cc,e['id'],oldgen) or not e['id'].startswith(cc+'-'): raise RuntimeError('Invalid old regional release')
                     if any(r['tag_name']==tag and public(r) for r in rows): d.run('gh','release','delete',tag,'--repo',d.REPO,'--yes','--cleanup-tag')
                 d.run('gh','release','delete',old['tag_name'],'--repo',d.REPO,'--yes','--cleanup-tag')
-    c=choose(done,d.now())
+    current_time=d.now()
+    c=choose(done,current_time,requested_updates(done,rows,current_time))
     if c is None:
         output(due='false',country='',generation='',matrix='[]')
         print('All planned European countries are current.'); return

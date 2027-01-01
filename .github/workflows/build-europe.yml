@@ -1,11 +1,6 @@
 name: Build European offline countries
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'europe/**'
-      - '.github/workflows/build-europe.yml'
 permissions:
   contents: read
 concurrency:
@@ -61,7 +56,11 @@ jobs:
           assert b.choose({'at':{'published_at':now.isoformat()}},now)=='it'
           all_done={c:{'published_at':now.isoformat()} for c in b.ORDER}
           assert b.choose(all_done,now) is None
-          all_done['at']['published_at']=(now-dt.timedelta(days=15)).isoformat()
+          all_done['at']['published_at']=(now-dt.timedelta(days=29, hours=23)).isoformat()
+          assert b.choose(all_done,now) is None
+          assert b.choose(all_done,now,requested=['at'])=='at'
+          assert b.choose({'at':all_done['at']},now,requested=['at'])=='it'
+          all_done['at']['published_at']=(now-dt.timedelta(days=30)).isoformat()
           assert b.choose(all_done,now)=='at'
           assert b.region_tag('at','at','42-1')==b.marker('at','42-1')
           assert b.region_tag('it','it-lazio','42-1')=='eu-it-lazio-42-1'
