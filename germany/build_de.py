@@ -89,7 +89,7 @@ def prepare():
     event=os.environ["GITHUB_EVENT_NAME"]
     current=releases()
     complete=[r for r in current if re.fullmatch(r"de-all-\d+-\d+",r["tag_name"]) and not r["draft"] and not r["prerelease"] and r["published_at"]]
-    due=event!="schedule" or not complete or now()-max(date(r["published_at"]) for r in complete)>=timedelta(days=14)
+    due=event!="schedule" or not complete or now()-max(date(r["published_at"]) for r in complete)>=timedelta(days=30)
     with open(os.environ["GITHUB_OUTPUT"],"a") as out:
         print("due="+str(due).lower(),file=out)
         print("generation="+GEN,file=out)
