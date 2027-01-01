@@ -43,7 +43,20 @@ jobs:
           sys.path.insert(0,'europe')
           import build as b
           now=dt.datetime.now(dt.timezone.utc)
-          assert b.ORDER==['at','it','no','se','fi','es','pt','nl','be','lu','pl','fr']
+          legacy=['at','it','no','se','fi','es','pt','nl','be','lu','pl','fr']
+          expanded=legacy+['cz','sk','hu','si','hr','ro','bg','gr','lt','lv','ee','ie','mt','cy']
+          assert b.ORDER==expanded
+          eu={'at','be','bg','hr','cy','cz','dk','ee','fi','fr','de','gr','hu','ie','it','lv','lt','lu','mt','nl','pl','pt','ro','sk','si','es','se'}
+          assert set(b.ORDER)|{'dk','de'}==eu|{'no'} and len(b.ORDER)==26
+          for i,c in enumerate(expanded[len(legacy):],len(legacy)):
+              done={k:{'published_at':now.isoformat()} for k in expanded[:i]}
+              assert b.choose(done,now)==c
+              cfg=b.COUNTRY[c]
+              assert not cfg['split'] and len(cfg['route'])==2
+              assert b.valid_source(b.d.BASE+cfg['slug']+'-latest.osm.pbf').endswith('-latest.osm.pbf')
+              if c not in ('ie','mt','cy'):
+                  assert any(c==b_ and a in {'dk','de',*expanded[:i]} for a,b_,_,_ in b.CROSS)
+          assert b.COUNTRY['ie']['slug']=='ireland-and-northern-ireland'
           assert b.choose({},now)=='at'
           assert b.choose({'at':{'published_at':now.isoformat()}},now)=='it'
           all_done={c:{'published_at':now.isoformat()} for c in b.ORDER}

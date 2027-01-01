@@ -106,6 +106,22 @@ COUNTRIES = [
     ('lu','luxembourg','Luxembourg','Luxembourg',[[49.6116,6.1319],[49.847,6.099]],False),
     ('pl','poland','Polska','Warszawa',[[52.2297,21.0122],[51.7592,19.456]],True),
     ('fr','france','France','Paris',[[48.8566,2.3522],[49.2583,4.0317]],True),
+    # Remaining EU members, appended without changing existing priorities.
+    # Mainland countries grow the connected graph before the island packs.
+    ('cz','czech-republic','Tjekkiet','Praha',[[50.0755,14.4378],[49.1951,16.6068]],False),
+    ('sk','slovakia','Slovakiet','Bratislava',[[48.1486,17.1077],[48.3064,18.0764]],False),
+    ('hu','hungary','Ungarn','Budapest',[[47.4979,19.0402],[47.6875,17.6504]],False),
+    ('si','slovenia','Slovenien','Ljubljana',[[46.0569,14.5058],[46.5547,15.6459]],False),
+    ('hr','croatia','Kroatien','Zagreb',[[45.8150,15.9819],[45.4929,15.5553]],False),
+    ('ro','romania','Rumænien','București',[[44.4268,26.1025],[44.8565,26.0256]],False),
+    ('bg','bulgaria','Bulgarien','София',[[42.6977,23.3219],[42.1354,24.7453]],False),
+    ('gr','greece','Grækenland','Αθήνα',[[37.9838,23.7275],[37.9386,22.9322]],False),
+    ('lt','lithuania','Litauen','Vilnius',[[54.6872,25.2797],[54.8985,23.9036]],False),
+    ('lv','latvia','Letland','Rīga',[[56.9496,24.1052],[56.6511,23.7214]],False),
+    ('ee','estonia','Estland','Tallinn',[[59.4370,24.7536],[58.3780,26.7290]],False),
+    ('ie','ireland-and-northern-ireland','Irland (inkl. Nordirland)','Dublin',[[53.3498,-6.2603],[53.4018,-6.3045]],False),
+    ('mt','malta','Malta','Valletta',[[35.8920,14.5058],[35.9099,14.4256]],False),
+    ('cy','cyprus','Cypern','Λευκωσία',[[35.1461,33.3410],[34.9229,33.6233]],False),
 ]
 ORDER = [x[0] for x in COUNTRIES]
 COUNTRY = {c:dict(slug=s,name=n,city=t,route=r,split=b) for c,s,n,t,r,b in COUNTRIES}
@@ -129,6 +145,17 @@ CROSS = [
     ('de','fr','Saarbrücken–Metz',[[49.2402,6.9969],[49.1193,6.1757]]),
     ('fr','es','Perpignan–Girona',[[42.6887,2.8948],[41.9794,2.8214]]),
     ('fr','it','Nice–Ventimiglia',[[43.7102,7.2620],[43.7912,7.6076]]),
+    ('de','cz','Dresden–Praha',[[51.0504,13.7373],[50.0755,14.4378]]),
+    ('at','sk','Wien–Bratislava',[[48.2082,16.3738],[48.1486,17.1077]]),
+    ('sk','hu','Bratislava–Győr',[[48.1486,17.1077],[47.6875,17.6504]]),
+    ('at','si','Graz–Maribor',[[47.0707,15.4395],[46.5547,15.6459]]),
+    ('si','hr','Ljubljana–Zagreb',[[46.0569,14.5058],[45.8150,15.9819]]),
+    ('hu','ro','Szeged–Arad',[[46.2530,20.1414],[46.1866,21.3123]]),
+    ('ro','bg','Giurgiu–Ruse',[[43.9037,25.9699],[43.8356,25.9657]]),
+    ('bg','gr','Blagoevgrad–Thessaloniki',[[42.0209,23.0943],[40.6401,22.9444]]),
+    ('pl','lt','Suwałki–Kaunas',[[54.1115,22.9300],[54.8985,23.9036]]),
+    ('lt','lv','Šiauliai–Jelgava',[[55.9349,23.3137],[56.6511,23.7214]]),
+    ('lv','ee','Valmiera–Tartu',[[57.5385,25.4264],[58.3780,26.7290]]),
 ]
 
 def valid_source(u):
