@@ -222,6 +222,7 @@ def retry_read(*args):
 
 d.gh=retry_read
 d.release_by_tag=wait_release
+d.upload=transport.upload_draft
 
 def read_release_asset(tag, name):
     """Fetch by immutable asset ID, including authenticated draft releases.

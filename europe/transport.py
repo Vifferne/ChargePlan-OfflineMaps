@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from urllib.parse import quote
 
 import build_de as d
 from manifest import decoded_sha
@@ -92,7 +93,97 @@ def package_component(source, folder, tag, role, fmt):
     return result
 
 
-def make_part(job, tiles, hashes, folder, tag, existing, previous):
+def matching_asset(asset, filename, size, digest):
+    return (asset.get("name") == filename and asset.get("state") == "uploaded"
+            and asset.get("size") == size and asset.get("digest") == "sha256:" + digest)
+
+
+def check_draft_id(release):
+    # A tag lookup is unreliable for draft releases. Once found, address the
+    # immutable numeric release ID and never modify a published release.
+    rid = int(release["id"])
+    row = json.loads(d.gh("api", f"repos/{d.REPO}/releases/{rid}"))
+    if int(row["id"]) != rid or row.get("tag_name") != release["tag_name"] or row.get("draft") is not True:
+        raise ValueError("Release identity changed or is no longer a draft")
+    return rid
+
+
+def assets_by_id(release):
+    rid = check_draft_id(release)
+    return [asset for page in json.loads(d.gh("api", "--paginate", "--slurp",
+                f"repos/{d.REPO}/releases/{rid}/assets?per_page=100")) for asset in page]
+
+
+def post_asset(release_id, path):
+    # GitHub's upload endpoint is keyed by numeric release ID. Do not use
+    # gh release upload (which resolves the draft by its tag for each file).
+    # Pass the token in curl config on stdin, not a command line or log.
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not token or any(x in token for x in ('"', "\n", "\r", chr(92))):
+        raise ValueError("Missing or invalid workflow upload credential")
+    endpoint = (f"https://uploads.github.com/repos/{d.REPO}/releases/"
+                f"{int(release_id)}/assets?name={quote(path.name, safe='')}")
+    result = subprocess.run(["curl", "--config", "-", "--silent", "--show-error",
+                             "--connect-timeout", "30", "--max-time", "600",
+                             "--request", "POST", "--upload-file", str(path),
+                             "--write-out", "\n%{http_code}", endpoint],
+                            input='header = "Authorization: Bearer ' + token + '"\n'
+                                  'header = "Accept: application/vnd.github+json"\n'
+                                  'header = "Content-Type: application/octet-stream"\n',
+                            text=True, capture_output=True, timeout=620)
+    body, _, code = result.stdout.rpartition("\n")
+    if result.returncode or code != "201":
+        # The response may be lost even after the upload succeeded. The
+        # caller will explicitly reconcile the asset using ID, digest, size.
+        raise RuntimeError(f"Upload response HTTP {code or '?'} (curl {result.returncode})")
+    return json.loads(body)
+
+
+def upload_verified(release, path, replace_existing=False):
+    """Retry a single asset without rebuilding an already validated graph."""
+    path = Path(path)
+    size, digest = path.stat().st_size, d.sha(path)
+    if not 0 < size < 2 * 1024**3:
+        raise ValueError("Invalid release asset size")
+    # Keep successful parts. Reconcile any ambiguous response before retrying,
+    # including HTTP 422/502, an interrupted upload, or an unfinished starter.
+    rows = release.get("assets", [])
+    replace_ids = {a["id"] for a in rows if a.get("name") == path.name} if replace_existing else set()
+    last = None
+    for attempt, delay in enumerate((0, 3, 10, 25, 45, 90), 1):
+        if delay:
+            time.sleep(delay)
+        try:
+            rid = check_draft_id(release)
+            if attempt > 1:
+                rows = assets_by_id(release)
+            existing = [a for a in rows if a.get("name") == path.name]
+            if len(existing) > 1:
+                raise ValueError("Duplicate named release asset")
+            if existing and existing[0]["id"] not in replace_ids and matching_asset(existing[0], path.name, size, digest):
+                return existing[0]
+            if existing:
+                # Only this exact named asset in this same draft is replaced;
+                # no release, published asset or other successful part is removed.
+                check_draft_id(release)
+                d.gh("api", "--method", "DELETE", f"repos/{d.REPO}/releases/assets/{int(existing[0]['id'])}")
+            uploaded = post_asset(rid, path)
+            if not matching_asset(uploaded, path.name, size, digest):
+                raise RuntimeError("Uploaded asset metadata did not verify")
+            return uploaded
+        except (RuntimeError, subprocess.SubprocessError, OSError, json.JSONDecodeError) as err:
+            last = err
+            print(f"Retrying verified asset {path.name} ({attempt}/6): {err}", flush=True)
+    raise RuntimeError("Verified asset upload failed: " + path.name) from last
+
+
+def upload_draft(tag, *paths):
+    release = d.release_by_tag(tag)
+    for path in paths:
+        upload_verified(release, path)
+
+
+def make_part(job, tiles, hashes, folder, tag, existing, previous, current):
     members, files = job
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         raw = Path(temp) / "part.tar"
@@ -118,11 +209,7 @@ def make_part(job, tiles, hashes, folder, tag, existing, previous):
         if not 0 < packed.stat().st_size < 2 * 1024**3:
             raise RuntimeError("Invalid transport size")
         if not (restored and candidate is existing.get(packed.name)):
-            # The workflow has a single publisher which depends on this job.
-            args = ["gh", "release", "upload", tag, str(packed), "--repo", d.REPO]
-            if packed.name in existing:
-                args.append("--clobber")
-            d.run(*args)
+            upload_verified(current, packed, replace_existing=bool(candidate and candidate is existing.get(packed.name) and not restored))
         return dict(role="routing", format=FORMAT, filename=packed.name, bytes=packed.stat().st_size,
                     sha256=d.sha(packed), compression="zstd", installed_filename=installed,
                     installed_bytes=raw_size, installed_sha256=raw_sha, url=d.url(tag, packed.name),
@@ -149,7 +236,7 @@ def create_chunks(tiles, groups, hashes, memberships, graph_id, folder, tag):
     completed = 0
     last_report = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(make_part, job, tiles, hashes, folder, tag, existing, previous): i
+        futures = {pool.submit(make_part, job, tiles, hashes, folder, tag, existing, previous, current): i
                    for i, job in enumerate(jobs)}
         try:
             for future in as_completed(futures):

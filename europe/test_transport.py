@@ -1,5 +1,6 @@
 """Exercise deterministic transport, integrity checks, and interruption recovery."""
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -48,13 +49,27 @@ class TransportTest(unittest.TestCase):
             assets={}; ids={}; uploads=[]
             def current(tag):
                 return {"tag_name":tag,"draft":True,"id":1,"assets":list(assets.values())}
-            def run(*args):
-                p=Path(args[4]); dest=storage/p.name
+            def post(release_id, p):
+                self.assertEqual(release_id, 1)
+                dest=storage/p.name
                 shutil.copyfile(p,dest)
                 i=len(ids)+1; ids[i]=dest
                 assets[p.name]={"id":i,"name":p.name,"state":"uploaded","size":p.stat().st_size,
                                 "digest":"sha256:"+t.d.sha(p)}
                 uploads.append(p.name)
+                return assets[p.name]
+            def api(*args):
+                if args[-1].endswith("/releases/1"):
+                    return json.dumps(current("draft"))
+                if args[-1].endswith("/releases/1/assets?per_page=100"):
+                    return json.dumps([list(assets.values())])
+                if "DELETE" in args:
+                    ident=int(args[-1].rsplit("/",1)[1])
+                    for name,a in list(assets.items()):
+                        if a["id"]==ident:
+                            del assets[name]
+                    return ""
+                raise AssertionError(args)
             original=subprocess.run
             def command(args,**kw):
                 if args[:2]==["gh","api"]:
@@ -66,7 +81,7 @@ class TransportTest(unittest.TestCase):
                 hashes={p.name:t.d.sha(p) for p in files}
                 return t.create_chunks(tiles,groups,hashes,membership,"graph",folder,"draft")
             with patch.object(t.d,"REGIONS",{"a":{},"b":{}}),patch.object(t.d,"releases",return_value=[]), \
-                 patch.object(t.d,"release_by_tag",side_effect=current),patch.object(t.d,"run",side_effect=run), \
+                 patch.object(t.d,"release_by_tag",side_effect=current),patch.object(t,"post_asset",side_effect=post),patch.object(t.d,"gh",side_effect=api), \
                  patch.object(t.subprocess,"run",side_effect=command),patch.dict(t.os.environ,{"GITHUB_RUN_ID":""}):
                 first=process()
                 self.assertEqual(len(uploads),2)
