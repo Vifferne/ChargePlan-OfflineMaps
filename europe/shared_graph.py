@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -243,6 +244,34 @@ def pack(job, tiles, hashes, tag):
                 installed_sha256=raw_sha, url=d.url(tag, target.name), regions=list(members), tile_count=len(files))
 
 
+def watched(*cmd):
+    """Log disk and memory, and stop cleanly before a full disk kills the runner."""
+    print("+", " ".join(map(str, cmd)), flush=True)
+    process = subprocess.Popen(list(map(str, cmd)), start_new_session=True)
+    lowest, seconds = None, 0
+    while True:
+        try:
+            code = process.wait(timeout=10)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        seconds += 10
+        free = shutil.disk_usage(ROOT).free / 1e9
+        lowest = free if lowest is None else min(lowest, free)
+        if seconds % 120 == 0:
+            info = dict(line.split(":") for line in Path("/proc/meminfo").read_text().splitlines())
+            print(f"RESOURCES {seconds//60} min: disk free {free:.0f} GB, memory available "
+                  f"{int(info['MemAvailable'].split()[0])/1e6:.1f} GB", flush=True)
+        if free < 2:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise RuntimeError("Stopped: the disk is almost full")
+    if lowest is not None:
+        print(f"LOWEST DISK SPACE: {lowest:.0f} GB", flush=True)
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
+
+
 def graph_tiles(pbf, tiles, work):
     from valhalla import get_config
     tiles.mkdir(parents=True)
@@ -253,7 +282,7 @@ def graph_tiles(pbf, tiles, work):
     d.write(conf, cfg)
     for tool in ("valhalla_build_admins", "valhalla_build_tiles"):
         started = time.monotonic()
-        d.run(sys.executable, "-m", "valhalla", tool, "-c", conf, pbf)
+        watched(sys.executable, "-m", "valhalla", tool, "-c", conf, pbf)
         print(f"TIME {tool}: {(time.monotonic()-started)/60:.1f} min", flush=True)
 
 

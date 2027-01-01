@@ -6,6 +6,10 @@ on:
         description: Publish the finished calculation from this earlier run ID
         type: string
         default: ''
+      sources_run:
+        description: Calculate again from road data already downloaded by this earlier run ID
+        type: string
+        default: ''
   schedule:
     - cron: '23 21 * * *'
 permissions:
@@ -17,7 +21,7 @@ env:
   GH_TOKEN: ${{ github.token }}
 jobs:
   plan:
-    if: inputs.reuse_run == ''
+    if: inputs.reuse_run == '' && inputs.sources_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -90,8 +94,12 @@ jobs:
           overwrite: true
   graph:
     needs: [plan, sources]
+    if: ${{ !cancelled() && inputs.reuse_run == '' && (needs.sources.result == 'success' || inputs.sources_run != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,15 +107,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Free disk space for the whole of Europe
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /opt/microsoft /opt/google /usr/local/share/powershell /usr/local/julia* /usr/local/share/chromium
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean
+          df -h / /mnt
       - uses: actions/download-artifact@v4
         with:
           name: graph-plan
           path: graph-plan
+          run-id: ${{ inputs.sources_run || github.run_id }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
           pattern: graph-source-*
           path: graph-sources
           merge-multiple: true
+          run-id: ${{ inputs.sources_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Calculate and test every country together
         run: |
           sudo apt-get update
