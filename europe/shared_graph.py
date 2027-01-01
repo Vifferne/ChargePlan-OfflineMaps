@@ -124,8 +124,20 @@ def source(key):
     url = p["sources"][key]
     SOURCES.mkdir(parents=True, exist_ok=True)
     full = SOURCES / (key + ".full.osm.pbf")
+    last = None
     target = SOURCES / (key + ".osm.pbf")
-    geofabrik.download(url, full)
+    for pause in (0, 300, 900, 1800):
+        # Geofabrik can refuse connections for a while. Wait instead of hammering.
+        if pause:
+            print(f"Geofabrik unavailable; waiting {pause//60} minutes", flush=True)
+            time.sleep(pause)
+        try:
+            geofabrik.download(url, full)
+            break
+        except RuntimeError as err:
+            last = err
+    else:
+        raise last
     shutil.rmtree(geofabrik.CACHE, ignore_errors=True)
     stamp = d.snapshot(full)
     size, digest = full.stat().st_size, d.sha(full)

@@ -42,7 +42,7 @@ jobs:
     if: needs.plan.outputs.due == 'true'
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 6
       matrix:
         source: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
