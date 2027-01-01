@@ -2,7 +2,7 @@ name: Build Denmark offline package
 on:
   workflow_dispatch:
   schedule:
-    - cron: '37 3 * * *'
+    - cron: '7 3 * * *'
 concurrency:
   group: denmark-offline-data
   cancel-in-progress: false
@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check publication age
+      - name: Check Danish calendar month
         id: due
         shell: bash
         env:
@@ -27,16 +27,22 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # A new production is due 30 days after the newest completed release.
+          # Denmark is independent: publish once per Danish calendar month.
+          # Check daily so a missed schedule or failed run does not lose a month.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
-          from datetime import datetime, timezone, timedelta
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          import re
           with open(os.path.join(os.environ["RUNNER_TEMP"],"releases.json")) as f:
               releases=[r for page in json.load(f) for r in page]
           dates=[datetime.fromisoformat(r["published_at"].replace("Z","+00:00"))
-                 for r in releases if r["tag_name"].startswith("dk-") and not r["draft"] and not r["prerelease"] and r["published_at"]]
-          due=not dates or datetime.now(timezone.utc)-max(dates)>=timedelta(days=30)
+                 for r in releases if re.fullmatch(r"dk-\d+-\d+", r["tag_name"]) and not r["draft"] and not r["prerelease"] and r["published_at"]]
+          tz=ZoneInfo('Europe/Copenhagen')
+          now=datetime.now(tz)
+          month_start=now.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+          due=not any(month_start <= d.astimezone(tz) <= now for d in dates)
           print("run="+str(due).lower())
           PY
       - uses: actions/checkout@v4
