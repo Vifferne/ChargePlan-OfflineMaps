@@ -315,6 +315,8 @@ def check_stages():
     d.clean_dirs()
     if not stages_match(SOURCES / "lu.osm.pbf"):
         raise RuntimeError("The staged calculation must be corrected before building Europe")
+    for folder in (d.WORK, d.DIST):  # build() requires a clean start.
+        shutil.rmtree(folder)
 
 
 def build():
