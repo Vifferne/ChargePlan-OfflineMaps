@@ -128,16 +128,16 @@ jobs:
           merge-multiple: true
           run-id: ${{ inputs.sources_run || github.run_id }}
           github-token: ${{ github.token }}
-      - name: Calculate and test every country together
+      - name: Check the calculation quickly on Luxembourg
         run: |
           sudo apt-get update
           sudo apt-get install -y osmium-tool zstd
           python -m pip install --only-binary=:all: -r requirements.txt shapely==2.1.2
           df -h .
           free -h
-          if [ "$(df -PB1 . | awk 'NR==2 {print $4}')" -gt 64424509440 ]; then
-            sudo fallocate -l 12G /mnt/chargeplan-swap && sudo chmod 600 /mnt/chargeplan-swap && sudo mkswap /mnt/chargeplan-swap && sudo swapon /mnt/chargeplan-swap || echo 'Extra swap unavailable; using runner defaults'
-          fi
+          python europe/shared_graph.py check-stages
+      - name: Calculate and test every country together
+        run: |
           python europe/shared_graph.py build
           df -h .
       - uses: actions/upload-artifact@v4

@@ -149,20 +149,8 @@ def source(key):
     url = p["sources"][key]
     SOURCES.mkdir(parents=True, exist_ok=True)
     full = SOURCES / (key + ".full.osm.pbf")
-    last = None
     target = SOURCES / (key + ".osm.pbf")
-    for pause in (0, 300, 900, 1800):
-        # Geofabrik can refuse connections for a while. Wait instead of hammering.
-        if pause:
-            print(f"Geofabrik unavailable; waiting {pause//60} minutes", flush=True)
-            time.sleep(pause)
-        try:
-            monthly_source.fetch(url, full, p["day"])
-            break
-        except RuntimeError as err:
-            last = err
-    else:
-        raise last
+    monthly_source.fetch(url, full, p["day"])
     shutil.rmtree(geofabrik.CACHE, ignore_errors=True)
     stamp = d.snapshot(full)
     size, digest = full.stat().st_size, d.sha(full)
@@ -272,7 +260,14 @@ def watched(*cmd):
         raise subprocess.CalledProcessError(code, cmd)
 
 
-def graph_tiles(pbf, tiles, work):
+# (last stage, files no later stage reads). Without this, temporary files for
+# the whole of Europe fill the disk long after they were last needed.
+STAGES = (("initialize", "parsenodes", ("pbf",)),
+          ("constructedges", "build", ("ways.bin", "way_nodes.bin", "nodes.bin", "edges.bin")),
+          ("enhance", "cleanup", ()))
+
+
+def graph_tiles(pbf, tiles, work, staged=False):
     from valhalla import get_config
     tiles.mkdir(parents=True)
     cfg = get_config(tile_dir=str(tiles.resolve()), tile_extract="")
@@ -280,10 +275,46 @@ def graph_tiles(pbf, tiles, work):
                           max_cache_size=500000000, tile_url="")
     conf = work / "valhalla.json"
     d.write(conf, cfg)
-    for tool in ("valhalla_build_admins", "valhalla_build_tiles"):
+    jobs = [("valhalla_build_admins", (), ())]
+    jobs += [("valhalla_build_tiles", ("-s", a, "-e", b), done) for a, b, done in STAGES] if staged else [("valhalla_build_tiles", (), ())]
+    for tool, options, finished in jobs:
         started = time.monotonic()
-        watched(sys.executable, "-m", "valhalla", tool, "-c", conf, pbf)
-        print(f"TIME {tool}: {(time.monotonic()-started)/60:.1f} min", flush=True)
+        watched(sys.executable, "-m", "valhalla", tool, "-c", conf, *options, pbf)
+        for name in finished:
+            (pbf if name == "pbf" else tiles / name).unlink(missing_ok=True)
+        print(f"TIME {tool} {' '.join(options)}: {(time.monotonic()-started)/60:.1f} min, "
+              f"disk free {shutil.disk_usage(ROOT).free/1e9:.0f} GB", flush=True)
+
+
+def stages_match(pbf):
+    """Prove on Luxembourg, in two minutes, that stages give the same graph."""
+    tests = [("Luxembourg–Ettelbruck", [[49.6116, 6.1319], [49.847, 6.099]]),
+             ("Esch–Clervaux", [[49.4958, 5.9806], [50.0547, 6.0314]])]
+    found = []
+    try:
+        for staged in (False, True):
+            with tempfile.TemporaryDirectory(dir=d.WORK) as td:
+                work = Path(td)
+                copy = work / "lu.osm.pbf"
+                shutil.copyfile(pbf, copy)
+                graph_tiles(copy, work / "tiles", work, staged)
+                files = {f.relative_to(work / "tiles").as_posix(): f.stat().st_size for f in (work / "tiles").rglob("*.gph")}
+                routes = [(r["distance_km"], r["maneuvers"]) for r in b.named_route_test(work / "tiles", tests)]
+                found.append((files, routes))
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as err:
+        print("Staged calculation is not usable:", str(err)[:400], flush=True)
+        return False
+    (one, first), (two, second) = found
+    same = bool(one) and set(one) == set(two) and first == second and abs(sum(one.values()) - sum(two.values())) <= sum(one.values()) / 1000
+    print("STAGED CALCULATION VERIFIED" if same else "STAGED CALCULATION DIFFERS", len(one), sum(one.values()), sum(two.values()), first, second, flush=True)
+    return same
+
+
+def check_stages():
+    """Fail within minutes, not hours, if a tool update changes the stages."""
+    d.clean_dirs()
+    if not stages_match(SOURCES / "lu.osm.pbf"):
+        raise RuntimeError("The staged calculation must be corrected before building Europe")
 
 
 def build():
@@ -311,8 +342,8 @@ def build():
     for path in paths:
         path.unlink()
     tiles = d.WORK / "tiles"
-    graph_tiles(merged, tiles, d.WORK)
-    merged.unlink()
+    graph_tiles(merged, tiles, d.WORK, staged=True)
+    merged.unlink(missing_ok=True)
     polys = {k: d.get_polygon(k) for k in b.GERMAN_REGIONS} if p["base"] else {}
     polys.update({k: shape(v["geometry"]).buffer(0) for k, v in p["regions"].items()})
     groups, hashes, membership, graph = d.assign_tiles(tiles, polys)
@@ -483,10 +514,10 @@ def fan_out():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("plan", "source", "build", "publish", "fan-out"))
+    parser.add_argument("mode", choices=("plan", "source", "check-stages", "build", "publish", "fan-out"))
     parser.add_argument("key", nargs="?")
     a = parser.parse_args()
     if a.mode == "source":
         source(a.key)
     else:
-        {"plan": plan, "build": build, "publish": publish, "fan-out": fan_out}[a.mode]()
+        {"plan": plan, "check-stages": check_stages, "build": build, "publish": publish, "fan-out": fan_out}[a.mode]()

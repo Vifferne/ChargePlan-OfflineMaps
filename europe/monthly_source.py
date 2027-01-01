@@ -104,11 +104,7 @@ def save(url, path):
     try:
         if any(c["day"] == day for c in copies(url)):
             return
-        rows = [r for r in d.releases() if r["tag_name"] == name(url) and r.get("draft")]
-        if not rows:
-            d.run("gh", "release", "create", name(url), "--repo", d.REPO, "--target", "main", "--draft", "--latest=false",
-                  "--title", "Monthly source copy", "--notes", "Internal: reused instead of downloading again.")
-        release = d.release_by_tag(name(url))
+        release = draft(url)
         old = list(release["assets"])
         count = 0
         with tempfile.TemporaryDirectory(dir=path.parent) as td, path.open("rb") as stream:
@@ -127,11 +123,34 @@ def save(url, path):
             transport.upload_verified(release, manifest)
         for a in old:
             # Only this source's own superseded internal copy.
-            if re.fullmatch(r"copy-\d{6}-\d+\.(part|json)", a["name"]) and not a["name"].startswith("copy-" + day):
+            if re.fullmatch(r"copy-\d{6}-\d+\.(part|json)|failed-\d+-\d+\.txt", a["name"]) and not a["name"].startswith("copy-" + day):
                 d.gh("api", "--method", "DELETE", f"repos/{d.REPO}/releases/assets/{int(a['id'])}")
         print("Saved for the rest of the month:", name(url), day, flush=True)
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
         print("Monthly copy not saved:", name(url), str(err)[:300], flush=True)
+
+
+def failure():
+    return f"failed-{os.environ.get('GITHUB_RUN_ID', '0')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}.txt"
+
+
+def draft(url):
+    if not any(r["tag_name"] == name(url) and r.get("draft") for r in d.releases()):
+        d.run("gh", "release", "create", name(url), "--repo", d.REPO, "--target", "main", "--draft", "--latest=false",
+              "--title", "Monthly source copy", "--notes", "Internal: reused instead of downloading again.")
+    return d.release_by_tag(name(url))
+
+
+def report_failure(url, folder):
+    """Release the waiting jobs at once; they are retried together."""
+    import transport
+    try:
+        with tempfile.TemporaryDirectory(dir=folder) as td:
+            note = Path(td) / failure()
+            note.write_text("Geofabrik unavailable\n")
+            transport.upload_verified(draft(url), note)
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as err:
+        print("Could not notify waiting jobs:", str(err)[:200], flush=True)
 
 
 def fetch(url, target, day=None):
@@ -145,8 +164,23 @@ def fetch(url, target, day=None):
         # Another job of this country downloads the same national file.
         for _ in range(180):
             time.sleep(60)
+            if any(a["name"] == failure() for r in d.releases() if r["tag_name"] == name(url) for a in r.get("assets", [])):
+                raise RuntimeError("The job downloading this national file failed: " + url)
             if any(fresh(c) for c in copies(url)) and restore(url, target, day):
                 return
         raise RuntimeError("The shared national download is not ready: " + url)
-    geofabrik.download(url, target)
+    last = None
+    for pause in (0, 300, 900, 1800):
+        # A refusal is usually short. Wait calmly instead of failing every job.
+        if pause:
+            print(f"Geofabrik unavailable; waiting {pause//60} minutes", flush=True)
+            time.sleep(pause)
+        try:
+            geofabrik.download(url, target)
+            break
+        except RuntimeError as err:
+            last = err
+    else:
+        report_failure(url, Path(target).parent)
+        raise last
     save(url, target)

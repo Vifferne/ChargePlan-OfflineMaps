@@ -60,6 +60,20 @@ class MonthlyTest(unittest.TestCase):
             self.fetch(role="wait")
         self.assertEqual(self.downloads, 0)
 
+    def test_failed_download_releases_waiting_jobs(self):
+        def refused(*_):
+            self.downloads += 1
+            raise RuntimeError("refused")
+        with patch.object(m.geofabrik, "download", refused), self.assertRaises(RuntimeError):
+            self.fetch()
+        self.assertEqual(self.downloads, 4)
+        pauses = []
+        with patch.object(m.time, "sleep", pauses.append), self.assertRaisesRegex(RuntimeError, "national file failed"):
+            self.fetch(role="wait")
+        self.assertEqual(pauses, [60])
+        self.fetch()  # The next attempt recovers and clears the note.
+        self.assertFalse([a for a in self.rows[0]["assets"] if a["name"].startswith("failed")])
+
     def test_queue_waits_for_shared_graph(self):
         now = dt.datetime(2027, 1, 1, 16, tzinfo=dt.timezone.utc)
         row = lambda s, c: json.dumps(dict(workflow_runs=[dict(status=s, conclusion=c, updated_at="2027-01-01T15:00:00Z")]))
