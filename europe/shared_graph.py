@@ -19,6 +19,7 @@ import time
 
 import build as b
 import geofabrik
+import monthly_source
 import transport
 from manifest import decoded_sha
 
@@ -27,8 +28,8 @@ ROOT = b.ROOT
 PLAN = ROOT / "graph-plan" / "plan.json"
 SOURCES = ROOT / "graph-sources"
 PACK = ROOT / "graph-pack"
-MAX_AGE = timedelta(days=33)
-REFRESH = timedelta(days=25)
+MAX_AGE = timedelta(days=40)
+REFRESH = timedelta(days=30)  # One download and one calculation a month.
 SHARD = 450  # GitHub allows at most 1000 assets in one release.
 # Everything Valhalla reads for roads, ferries, restrictions and borders.
 # Nodes and ways referenced by a match are always retained with their tags.
@@ -75,8 +76,31 @@ def dated(url):
     raise RuntimeError("Source date unavailable: " + url) from last
 
 
+def stored_day(urls):
+    """A month in progress keeps its day, so nothing is downloaded twice."""
+    if not os.environ.get("MONTHLY_SOURCE"):
+        return None
+    rows = d.releases()
+    days = {k: {c["day"] for c in monthly_source.copies(u, rows) if monthly_source.fresh(c)} for k, u in urls.items()}
+    for day in sorted(set().union(*days.values()), reverse=True):
+        try:
+            for k, u in urls.items():
+                if day not in days[k]:
+                    want = re.sub(r"-latest\.osm\.pbf$", "-" + day + ".osm.pbf", u)
+                    if not geofabrik.approved_extract(want, geofabrik.transfer(want, None, "", head=True)):
+                        raise ValueError("Not available")
+            return day
+        except (subprocess.CalledProcessError, OSError, ValueError):
+            continue
+    return None
+
+
 def same_day(urls):
     """Pin every country to one day, so that borders always fit together."""
+    day = stored_day(urls)
+    if day:
+        print("Continuing with this month's map day:", day, flush=True)
+        return day, {k: re.sub(r"-latest\.osm\.pbf$", "-" + day + ".osm.pbf", u) for k, u in urls.items()}
     with ThreadPoolExecutor(max_workers=4) as pool:
         found = dict(zip(urls, pool.map(dated, urls.values())))
     day = min(re.search(r"-(\d{6})\.osm\.pbf$", u)[1] for u in found.values())
@@ -132,7 +156,7 @@ def source(key):
             print(f"Geofabrik unavailable; waiting {pause//60} minutes", flush=True)
             time.sleep(pause)
         try:
-            geofabrik.download(url, full)
+            monthly_source.fetch(url, full, p["day"])
             break
         except RuntimeError as err:
             last = err

@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'germany'))
 import build_de as d
 import geofabrik
+import monthly_source
 import source_checkpoint
 import transport
 from baseline_store import Store
@@ -35,6 +36,7 @@ def download_source(url, path):
     if geofabrik.trusted(url):
         if path.name == 'parent.osm.pbf' and os.environ.get('GEOFABRIK_SHARED_PBF_DIR'):
             return shared_parent(url, path, Path(os.environ['GEOFABRIK_SHARED_PBF_DIR']))
+        if url.endswith('.osm.pbf'): return monthly_source.fetch(url, path)
         return geofabrik.download(url, path)
     return _original_download(url, path)
 d.download = download_source
@@ -48,7 +50,7 @@ def shared_parent(url, path, folder):
     if not data.exists() or not proof.exists() or geofabrik.digest(data) != proof.read_text().strip():
         data.unlink(missing_ok=True)
         proof.unlink(missing_ok=True)
-        geofabrik.download(url, data)
+        monthly_source.fetch(url, data)
         proof.write_text(geofabrik.digest(data)+'\n')
     else:
         print('Reusing verified national extract for region:', url, flush=True)
@@ -71,11 +73,16 @@ def map_batch(c,gen,regions):
     plan=configure(c,gen)
     if not isinstance(regions,list) or not regions or len(regions)>3 or len(set(regions))!=len(regions):
         raise RuntimeError('Invalid regional batch')
-    if regions not in [g['regions'] for g in region_batches(plan['regions'])]:
+    groups=[g['regions'] for g in region_batches(plan['regions'])]
+    if regions not in groups:
         raise RuntimeError('Batch does not match immutable plan')
+    # The first batch of a national file downloads it; the others wait for its copy.
+    source=plan['regions'][regions[0]]['source']
+    first=next(g for g in groups if plan['regions'][g[0]]['source']==source)
+    role='download' if regions==first else 'wait'
     failures=[]
     with tempfile.TemporaryDirectory(prefix='verified-parent-',dir=ROOT) as td:
-        env={**os.environ,'GEOFABRIK_SHARED_PBF_DIR':td}
+        env={**os.environ,'GEOFABRIK_SHARED_PBF_DIR':td,'MONTHLY_SOURCE':role}
         for rid in regions:
             # One process per region keeps the original build and its globals isolated.
             # Remove only this runner's temporary work after each attempt.
@@ -215,7 +222,7 @@ def resumable(rows, now):
     for r in rows:
         m=re.fullmatch(r'eu-([a-z]{2})-all-\d+-\d+',r.get('tag_name',''))
         if not m or not r.get('draft') or not r.get('created_at'): continue
-        if not timedelta(0)<=now-d.date(r['created_at'])<=timedelta(hours=36): continue
+        if not timedelta(0)<=now-d.date(r['created_at'])<=timedelta(days=7): continue
         assets={a.get('name') for a in r.get('assets',[]) if a.get('state')=='uploaded'}
         if 'map-preparation-ready.json' in assets: found.add(m[1])
         elif PLAN_NAME in assets and ('map-search.json' in assets or 'routing-index.json' in assets): found.add(m[1])
@@ -233,6 +240,15 @@ def active_preparations():
         m=re.fullmatch(r'Prepare maps · ([a-z]{2})',r.get('display_title') or '')
         if m and r.get('status')!='completed': found.add(m[1])
     return found
+
+def graph_pending(now):
+    """Is the one shared calculation under way, or due for an automatic retry?"""
+    try:
+        rows=json.loads(ORIGINAL_GH('api',f'repos/{d.REPO}/actions/workflows/build-europe-graph.yml/runs?branch=main&per_page=1'))['workflow_runs']
+    except (subprocess.CalledProcessError,ValueError,KeyError) as err:
+        print('Shared graph status unavailable:',str(err),flush=True)
+        return False
+    return bool(rows) and (rows[0]['status']!='completed' or (rows[0]['conclusion']!='success' and now-d.date(rows[0]['updated_at'])<timedelta(hours=48)))
 
 def wait_release(tag):
     # New draft releases are eventually consistent in GitHub list/download APIs.
@@ -567,6 +583,9 @@ def prepare():
     current_time=d.now()
     requested=requested_updates(done,rows,current_time)
     import shared_graph
+    if graph_pending(current_time) and restored_plan() is None:
+        output(due='false',country='',generation='',matrix='[]')
+        print('Waiting for the shared road graph instead of downloading and calculating every country again.'); return
     if shared_graph.find(rows,current_time):
         c=choose(done,current_time,requested,resumable(rows,current_time),active_preparations())
     else:

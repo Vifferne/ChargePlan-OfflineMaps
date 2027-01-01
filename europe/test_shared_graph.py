@@ -25,7 +25,7 @@ class SharedGraphTest(unittest.TestCase):
         rows = [self.graph("graph-eu-1-1", 50), self.graph("graph-eu-2-1", 5), self.graph("graph-eu-3-1", 1, ()),
                 self.graph("graph-eu-4-1-p2", 1)]
         self.assertEqual(s.find(rows, NOW)["tag_name"], "graph-eu-2-1")
-        self.assertIsNone(s.find([self.graph("graph-eu-1-1", 24*40)], NOW))
+        self.assertIsNone(s.find([self.graph("graph-eu-1-1", 24*41)], NOW))
 
     def test_ready_country_first_and_busy_skipped(self):
         self.assertEqual(b.choose({}, NOW), "at")
@@ -36,7 +36,7 @@ class SharedGraphTest(unittest.TestCase):
     def test_resumable_is_fresh_draft_only(self):
         def row(c, hours, names, draft=True):
             return dict(tag_name=f"eu-{c}-all-9-1", draft=draft, created_at=iso(hours), assets=[asset(n) for n in names])
-        rows = [row("fi", 2, ["map-preparation-ready.json"]), row("es", 50, ["map-preparation-ready.json"]),
+        rows = [row("fi", 2, ["map-preparation-ready.json"]), row("es", 24*8, ["map-preparation-ready.json"]),
                 row("pt", 2, ["map-preparation-plan.json"]), row("se", 2, [b.PLAN_NAME, "map-search.json"]),
                 row("nl", 2, ["map-preparation-ready.json"], False)]
         self.assertEqual(b.resumable(rows, NOW), {"fi", "se"})

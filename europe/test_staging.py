@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as td:
     def upload(t,*paths):
         assert t==tag
         for p in paths: uploaded[p.name]=p.read_bytes()
-    with patch.object(b,'PLAN_DIR',td/'plan'),patch.object(b,'RESTORED_DIR',td/'restored'),patch.object(b.d,'releases',return_value=[de,at,it,no,row]),patch.object(b,'recover_recent_generation',return_value=None),patch.object(s,'adopt',return_value=plan),patch.object(b,'verify_marker'),patch.object(b,'checked_json',side_effect=lambda t,n:prev[t]),patch.object(b,'create_draft'),patch.object(b.d,'release_by_tag',return_value=row),patch.object(b.d,'upload',side_effect=upload),patch.object(b,'read_release_asset',side_effect=read),patch.dict(os.environ,{'GITHUB_RUN_ID':'987','GITHUB_RUN_ATTEMPT':'1','GITHUB_OUTPUT':str(td/'outputs')}):
+    with patch.object(b,'PLAN_DIR',td/'plan'),patch.object(b,'RESTORED_DIR',td/'restored'),patch.object(b.d,'releases',return_value=[de,at,it,no,row]),patch.object(b,'recover_recent_generation',return_value=None),patch.object(b,'graph_pending',return_value=False),patch.object(s,'adopt',return_value=plan),patch.object(b,'verify_marker'),patch.object(b,'checked_json',side_effect=lambda t,n:prev[t]),patch.object(b,'create_draft'),patch.object(b.d,'release_by_tag',return_value=row),patch.object(b.d,'upload',side_effect=upload),patch.object(b,'read_release_asset',side_effect=read),patch.dict(os.environ,{'GITHUB_RUN_ID':'987','GITHUB_RUN_ATTEMPT':'1','GITHUB_OUTPUT':str(td/'outputs')}):
         b.prepare()
         actual=json.loads(uploaded[b.PLAN_NAME])
         assert actual['generation']==gen and actual['country']==c

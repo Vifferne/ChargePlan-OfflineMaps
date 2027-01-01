@@ -48,6 +48,13 @@ def prepare(country):
     gen = os.environ['GITHUB_RUN_ID'] + '-1'
     tag = b.marker(country, gen)
     rows = b.d.releases()
+    waiting = [r for r in rows if re.fullmatch('eu-'+country+r'-all-\d+-\d+', r['tag_name']) and r.get('draft')
+               and has(r, READY) and not has(r, b.PLAN_NAME) and r.get('created_at')
+               and timedelta(0) <= b.d.now()-b.d.date(r['created_at']) <= timedelta(days=7)]
+    if waiting:
+        b.output(due='false', country=country, generation=gen, matrix='[]')
+        print('Map and search are already finished and waiting; nothing is downloaded again:', waiting[0]['tag_name'], flush=True)
+        return
     existing = next((r for r in rows if r['tag_name'] == tag), None)
     if existing and (not existing.get('draft') or has(existing, READY) or has(existing, b.PLAN_NAME)):
         b.output(due='false', country=country, generation=gen, matrix='[]')
@@ -98,7 +105,7 @@ def adopt(country,rows):
     for r in sorted(rows,key=lambda x:x.get('created_at') or '',reverse=True):
         match=re.fullmatch(r'eu-'+country+r'-all-(\d+-\d+)',r.get('tag_name',''))
         if not match or not r.get('draft') or not r.get('created_at'): continue
-        if not timedelta(0)<=b.d.now()-b.d.date(r['created_at'])<=timedelta(hours=36): continue
+        if not timedelta(0)<=b.d.now()-b.d.date(r['created_at'])<=timedelta(days=7): continue
         if not has(r,STAGE_PLAN) or not has(r,READY) or has(r,b.PLAN_NAME): continue
         gen=match[1]
         try:
