@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 345
     permissions:
       actions: write
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -154,7 +155,21 @@ jobs:
                               print(f"{wf}: run {key[0]} attempt {attempt}: {state}"
                                     + (f" ({delay}s)" if state == "backoff" else ""), flush=True)
                               previous[watch_key] = marker
-                          if state == "retry":
+                          stale_europe = False
+                          if wf == EUROPE and state in {"retry", "backoff", "ceiling"}:
+                              # A GitHub rerun uses its original commit; a code fix
+                              # must start a fresh run on main. prepare recovers the
+                              # immutable generation and completed assets.
+                              main_sha = json.loads(api(f"repos/{repo}/git/ref/heads/main"))["object"]["sha"]
+                              stale_europe = r.get("head_sha") != main_sha
+                          if stale_europe:
+                              dispatch_key = (wf, key, "new-code")
+                              if time.monotonic() - submitted.get(dispatch_key, -1000000) >= 180:
+                                  print(f"{wf}: failed older code; dispatching current main", flush=True)
+                                  api(f"repos/{repo}/actions/workflows/{wf}/dispatches", "--method", "POST", "-f", "ref=main")
+                                  submitted[dispatch_key] = time.monotonic()
+                              outstanding.append(30)
+                          elif state == "retry":
                               last_post = submitted.get(key)
                               if last_post is not None and time.monotonic() - last_post < 180:
                                   outstanding.append(30)

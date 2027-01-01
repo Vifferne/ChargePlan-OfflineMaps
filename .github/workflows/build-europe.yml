@@ -30,6 +30,7 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: shapely==2.1.2
           python -m py_compile europe/build.py germany/build_de.py
+          python europe/test_release_upload.py
           python europe/test_recovery.py
           python europe/test_geofabrik.py
           python europe/test_source_checkpoint.py
