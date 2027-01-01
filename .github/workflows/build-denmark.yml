@@ -1,13 +1,6 @@
 name: Build Denmark offline package
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/build-denmark.yml'
-      - 'scripts/**'
-      - 'requirements.txt'
-      - 'NOTICE.md'
   schedule:
     - cron: '37 3 * * *'
 concurrency:
@@ -34,16 +27,16 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # A new production is due 14 days after the newest completed release.
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          # A new production is due 30 days after the newest completed release.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           from datetime import datetime, timezone, timedelta
           with open(os.path.join(os.environ["RUNNER_TEMP"],"releases.json")) as f:
-              releases=json.load(f)
+              releases=[r for page in json.load(f) for r in page]
           dates=[datetime.fromisoformat(r["published_at"].replace("Z","+00:00"))
                  for r in releases if r["tag_name"].startswith("dk-") and not r["draft"] and not r["prerelease"] and r["published_at"]]
-          due=not dates or datetime.now(timezone.utc)-max(dates)>=timedelta(days=14)
+          due=not dates or datetime.now(timezone.utc)-max(dates)>=timedelta(days=30)
           print("run="+str(due).lower())
           PY
       - uses: actions/checkout@v4
