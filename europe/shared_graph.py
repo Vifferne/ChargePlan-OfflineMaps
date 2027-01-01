@@ -348,7 +348,7 @@ def publish():
     # The release holding the index becomes visible last.
     for t in sorted(hosts, key=lambda t: t == tag):
         if d.release_by_tag(t)["draft"]:
-            d.run("gh", "release", "edit", t, "--repo", d.REPO, "--draft=false", "--latest=false")
+            d.run("gh", "release", "edit", t, "--repo", d.REPO, "--target", "main", "--draft=false", "--latest=false")
     print("SHARED GRAPH PUBLISHED", tag, flush=True)
 
 

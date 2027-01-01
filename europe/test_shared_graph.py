@@ -86,6 +86,13 @@ class SharedGraphTest(unittest.TestCase):
     def test_failed_country_is_never_adopted(self):
         self.assertFalse(self.adopt(dict(se=["Invalid route"]))[0])
 
+    def test_new_draft_follows_current_main(self):
+        calls = []
+        with (patch.object(b.d, "releases", lambda: []), patch.object(b.d, "run", lambda *a: calls.append(a)),
+              patch.object(b, "wait_release", lambda t: None), patch.dict("os.environ", GITHUB_SHA="0"*40)):
+            b.create_draft("eu-fi-all-1-1", "x")
+        self.assertEqual(calls[0][calls[0].index("--target")+1], "main")
+
     def test_coverage_check_is_strict(self):
         with self.assertRaises(RuntimeError):
             b.check_graph(dict(graph_id="g", shared_graph="x", regions={"no": []}),

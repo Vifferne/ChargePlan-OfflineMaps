@@ -471,11 +471,13 @@ def country_regions(c, features):
 
 
 def create_draft(tag, title):
+    # Always tag the current main. GitHub answers HTTP 403 when a tag would point
+    # to an older commit whose workflow files have since changed.
     existing=[r for r in d.releases() if r['tag_name']==tag]
     if existing:
         if len(existing)!=1: raise RuntimeError('Duplicate tag '+tag)
         return
-    d.run('gh','release','create',tag,'--repo',d.REPO,'--target',os.environ['GITHUB_SHA'],'--draft','--latest=false','--title',title,'--notes','Independent offline map/search and coordinated routing. The complete aggregate manifest is published last.')
+    d.run('gh','release','create',tag,'--repo',d.REPO,'--target','main','--draft','--latest=false','--title',title,'--notes','Independent offline map/search and coordinated routing. The complete aggregate manifest is published last.')
     wait_release(tag)
 
 def output(**values):
@@ -962,8 +964,8 @@ def publish(c,gen):
     m.update(package_type='aggregate',regions=entries,source=idx['source'],routing_index=assets['routing-index.json'],validation=assets['validation.json'],production_plan=assets['production-plan.json'],download_plan='Deduplicate by immutable URL and SHA-256. Install routing only from one compatible graph ID.')
     upload_manifest(t,d.DIST/'aggregate',m)
     for e in entries:
-        if d.release_by_tag(e['release_tag'])['draft']: d.run('gh','release','edit',e['release_tag'],'--repo',d.REPO,'--draft=false','--latest=false')
-    if d.release_by_tag(t)['draft']: d.run('gh','release','edit',t,'--repo',d.REPO,'--draft=false','--latest=false')
+        if d.release_by_tag(e['release_tag'])['draft']: d.run('gh','release','edit',e['release_tag'],'--repo',d.REPO,'--target','main','--draft=false','--latest=false')
+    if d.release_by_tag(t)['draft']: d.run('gh','release','edit',t,'--repo',d.REPO,'--target','main','--draft=false','--latest=false')
     checked_json(t,'manifest.json')
     print('COMPLETE',c,gen,m['download_bytes'],m['installed_bytes'],flush=True)
 
