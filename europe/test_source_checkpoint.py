@@ -83,6 +83,42 @@ class Replication(unittest.TestCase):
         self.assertEqual(download.call_count,1); apply.assert_not_called()
         self.assertEqual(self.dest.read_bytes(),b"fresh full")
 
+    def test_outage_reuses_recent_verified_checkpoint(self):
+        stamp=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00","Z")
+        ident=dict(IDENT,timestamp=stamp)
+        meta=dict(self.meta,identity=ident,bytes=self.old.stat().st_size,sha256=s.g.digest(self.old))
+        with patch.object(s,"checkpoint",return_value=(self.old,meta)),patch.object(s,"update",side_effect=RuntimeError("replication offline")),patch.object(s.g,"download",side_effect=RuntimeError("source offline")),patch.object(s,"identity",return_value=ident),patch.object(s,"validate") as verify,patch.object(s,"remember") as remember:
+            self.assertEqual(s.acquire(URL,self.dest),"verified-backup")
+            verify.assert_called_once_with(self.dest)
+            remember.assert_not_called()
+        self.assertEqual(self.dest.read_bytes(),self.old.read_bytes())
+
+    def test_outage_rejects_old_or_corrupt_backup(self):
+        now=datetime.datetime.now(datetime.timezone.utc)
+        for age,sha in ((s.g.PBF_MAX_AGE+60,s.g.digest(self.old)),(0,"0"*64)):
+            with self.subTest(age=age,sha=sha):
+                stamp=(now-datetime.timedelta(seconds=age)).isoformat(timespec="seconds").replace("+00:00","Z")
+                ident=dict(IDENT,timestamp=stamp)
+                meta=dict(self.meta,identity=ident,bytes=self.old.stat().st_size,sha256=sha)
+                with patch.object(s,"checkpoint",return_value=(self.old,meta)),patch.object(s,"update",side_effect=RuntimeError("replication offline")),patch.object(s.g,"download",side_effect=RuntimeError("source offline")),patch.object(s,"identity",return_value=ident),patch.object(s,"validate"):
+                    with self.assertRaisesRegex(RuntimeError,"source offline"): s.acquire(URL,self.dest)
+                self.assertFalse(self.dest.exists())
+
+    def test_restored_remote_checkpoint_survives_until_fallback(self):
+        from unittest.mock import Mock
+        stamp=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00","Z")
+        ident=dict(IDENT,timestamp=stamp)
+        meta=dict(self.meta,identity=ident,bytes=self.old.stat().st_size,sha256=s.g.digest(self.old))
+        store=Mock()
+        def restore(url,remote):
+            shutil.copyfile(self.old,remote)
+            return remote,meta
+        store.restore.side_effect=restore
+        with patch.object(s,"checkpoint",return_value=None),patch.object(s,"update",side_effect=RuntimeError("replication offline")),patch.object(s.g,"download",side_effect=RuntimeError("source offline")),patch.object(s,"identity",return_value=ident),patch.object(s,"validate"):
+            self.assertEqual(s.acquire(URL,self.dest,store),"verified-backup")
+        self.assertEqual(self.dest.read_bytes(),self.old.read_bytes())
+        self.assertFalse(self.dest.with_suffix(".baseline.pbf").exists())
+
     @unittest.skipUnless(shutil.which("osmium"),"Osmium integration runs on production runner")
     def test_real_osmium_diff(self):
         xml=self.root/"old.osm"
@@ -103,3 +139,4 @@ class Replication(unittest.TestCase):
         self.assertIn("n1 v2",out);self.assertIn("n3 v1",out);self.assertNotIn("n2 ",out)
 
 if __name__=="__main__": unittest.main()
+
