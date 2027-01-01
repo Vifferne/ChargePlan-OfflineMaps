@@ -13,6 +13,10 @@ ROAD_KEYS = ("traffic_signals", "stop", "give_way", "crossing", "speed_camera", 
 ROAD_ATTR = ("maxspeed", "lanes", "turn:lanes", "oneway", "ref", "junction",
              "traffic_calming", "surface", "access", "opening_hours", "brand", "operator",
              "socket:type2", "socket:ccs", "socket:chademo", "capacity", "wheelchair")
+# An object without any of these keys can never be classified below. Let Osmium
+# drop it natively instead of calling Python for every untagged road vertex.
+CLASSIFY_KEYS = CATEGORIES + ("addr:housenumber", "addr:street", "addr:place", "place",
+                              "highway", "traffic_calming", "enforcement")
 PLACE_KEYS = ("city", "town", "village", "hamlet", "suburb", "neighbourhood", "locality")
 SCHEMA = """
 CREATE TABLE text_groups(
@@ -154,7 +158,9 @@ def main():
         db.execute("PRAGMA synchronous=OFF")
         db.executescript(SCHEMA)
         handler=Builder(db)
-        handler.apply_file(str(args.pbf),locations=True,idx="flex_mem")
+        # Filters affect callbacks only: way locations and areas stay complete.
+        handler.apply_file(str(args.pbf),locations=True,idx="flex_mem",
+                           filters=[osmium.filter.KeyFilter(*CLASSIFY_KEYS)])
         handler.flush()
         db.executescript(INDEXES)
         db.execute("INSERT INTO geo SELECT id,lon,lon,lat,lat FROM feature_core")

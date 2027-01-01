@@ -1,0 +1,135 @@
+name: Build shared European road graph
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 21 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: europe-shared-graph
+  cancel-in-progress: false
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      due: ${{ steps.plan.outputs.due }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select one map day for every country
+        id: plan
+        run: |
+          python -m pip install --only-binary=:all: shapely==2.1.2
+          python europe/shared_graph.py plan
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.due == 'true'
+        with:
+          name: graph-plan
+          path: graph-plan/
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+  sources:
+    needs: plan
+    if: needs.plan.outputs.due == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        source: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: graph-plan
+          path: graph-plan
+      - name: Download once and keep only road data
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: shapely==2.1.2
+          python europe/shared_graph.py source "$SOURCE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graph-source-${{ matrix.source }}
+          path: graph-sources/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+  graph:
+    needs: [plan, sources]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: graph-plan
+          path: graph-plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: graph-source-*
+          path: graph-sources
+          merge-multiple: true
+      - name: Calculate and test every country together
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool zstd
+          python -m pip install --only-binary=:all: -r requirements.txt shapely==2.1.2
+          df -h .
+          free -h
+          if [ "$(df -PB1 . | awk 'NR==2 {print $4}')" -gt 64424509440 ]; then
+            sudo fallocate -l 12G /mnt/chargeplan-swap && sudo chmod 600 /mnt/chargeplan-swap && sudo mkswap /mnt/chargeplan-swap && sudo swapon /mnt/chargeplan-swap || echo 'Extra swap unavailable; using runner defaults'
+          fi
+          python europe/shared_graph.py build
+          df -h .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graph-pack
+          path: graph-pack/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+  publish:
+    needs: graph
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: graph-pack
+          path: graph-pack
+      - name: Upload separately so a retry never recalculates the graph
+        run: python europe/shared_graph.py publish

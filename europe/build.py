@@ -178,10 +178,16 @@ def completed(releases):
         if rows: out[c] = max(rows, key=lambda r:d.date(r['published_at']))
     return out
 
-def choose(done, now, requested=()):
+def choose(done, now, requested=(), ready=(), busy=()):
     # Finish the initial coverage before refreshing already published countries.
-    for c in ORDER:
-        if c not in done: return c
+    # With a shared graph, countries are independent: publish a prepared country
+    # first and do not duplicate maps that another job is already building.
+    missing=[c for c in ORDER if c not in done]
+    for c in missing:
+        if c in ready: return c
+    for c in missing:
+        if c not in busy: return c
+    if missing: return None
     # A user-requested preparation can trigger an early update after initial coverage.
     for c in requested:
         if c in ORDER: return c
@@ -202,6 +208,31 @@ def requested_updates(done, rows, now):
         if {'map-preparation-plan.json','map-preparation-ready.json'} <= assets:
             requests.append((created,c))
     return list(dict.fromkeys(c for _,c in sorted(requests)))
+
+def resumable(rows, now):
+    """Countries with a fresh prepared or partly produced draft."""
+    found=set()
+    for r in rows:
+        m=re.fullmatch(r'eu-([a-z]{2})-all-\d+-\d+',r.get('tag_name',''))
+        if not m or not r.get('draft') or not r.get('created_at'): continue
+        if not timedelta(0)<=now-d.date(r['created_at'])<=timedelta(hours=36): continue
+        assets={a.get('name') for a in r.get('assets',[]) if a.get('state')=='uploaded'}
+        if 'map-preparation-ready.json' in assets: found.add(m[1])
+        elif PLAN_NAME in assets and ('map-search.json' in assets or 'routing-index.json' in assets): found.add(m[1])
+    return found
+
+def active_preparations():
+    """Countries whose independent map job is queued or running right now."""
+    found=set()
+    try:
+        rows=json.loads(ORIGINAL_GH('api',f'repos/{d.REPO}/actions/workflows/prepare-europe-country.yml/runs?branch=main&per_page=100'))['workflow_runs']
+    except (subprocess.CalledProcessError,ValueError,KeyError) as err:
+        print('Preparation status unavailable:',str(err),flush=True)
+        return found
+    for r in rows:
+        m=re.fullmatch(r'Prepare maps · ([a-z]{2})',r.get('display_title') or '')
+        if m and r.get('status')!='completed': found.add(m[1])
+    return found
 
 def wait_release(tag):
     # New draft releases are eventually consistent in GitHub list/download APIs.
@@ -532,10 +563,21 @@ def prepare():
                     if any(r['tag_name']==tag and public(r) for r in rows): d.run('gh','release','delete',tag,'--repo',d.REPO,'--yes','--cleanup-tag')
                 d.run('gh','release','delete',old['tag_name'],'--repo',d.REPO,'--yes','--cleanup-tag')
     current_time=d.now()
-    c=choose(done,current_time,requested_updates(done,rows,current_time))
+    requested=requested_updates(done,rows,current_time)
+    import shared_graph
+    if shared_graph.find(rows,current_time):
+        c=choose(done,current_time,requested,resumable(rows,current_time),active_preparations())
+    else:
+        c=choose(done,current_time,requested)
+    # A retry keeps its own immutable country; the dynamic order must not change it.
+    previous=restored_plan()
+    if previous is not None:
+        old=json.loads(previous)
+        if not (old['country'] in done and done[old['country']]['tag_name']==marker(old['country'],old['generation'])):
+            c=old['country']
     if c is None:
         output(due='false',country='',generation='',matrix='[]')
-        print('All planned European countries are current.'); return
+        print('No European country needs production right now.'); return
     gen=os.environ['GITHUB_RUN_ID']+'-1' # default for a fresh country generation
     restored=restored_plan()
     if restored is None and os.environ.get('GITHUB_RUN_ATTEMPT','1')=='1':
@@ -801,6 +843,23 @@ def sample_route(tiles,poly,label):
             except (RuntimeError, ValueError, KeyError): pass
     raise RuntimeError('No validated local route in '+label)
 
+def check_graph(idx,report,plan):
+    """Every region of this country must be covered and route-tested."""
+    regions=set(plan['regions'])
+    expected=regions if idx.get('shared_graph') else set(d.REGIONS)
+    tested=set(report['single_region'])
+    if (report['graph_id']!=idx['graph_id'] or not expected<=set(idx['regions']) or not expected<=tested
+            or (not idx.get('shared_graph') and (set(idx['regions'])!=expected or tested!=expected))):
+        raise RuntimeError('Incomplete routing validation')
+
+def verify_parts(parts):
+    hosts={}
+    for p in parts:
+        t=p['url'].split('/releases/download/',1)[1].split('/',1)[0]
+        if p['url']!=d.url(t,p['filename']): raise RuntimeError('Invalid routing part URL')
+        if t not in hosts: hosts[t]=d.release_by_tag(t)
+        d.verified_asset(hosts[t],p)
+
 def routing(c,gen):
     from shapely.geometry import shape
     from valhalla import get_config
@@ -808,11 +867,14 @@ def routing(c,gen):
     if any(a['name']=='routing-index.json' for a in rel['assets']):
         try:
             idx=checked_json(t,'routing-index.json'); report=checked_json(t,'validation.json')
-            if set(idx['regions'])!=set(d.REGIONS) or idx['graph_id']!=report['graph_id'] or set(report['single_region'])!=set(d.REGIONS): raise RuntimeError('Incomplete prior graph')
-            for f in idx['parts']: d.verified_asset(rel,f)
+            check_graph(idx,report,plan)
+            verify_parts(idx['parts'])
             print('Reusing verified routing graph'); return
         except RuntimeError:
             if not rel['draft']: raise
+    import shared_graph
+    if shared_graph.adopt(plan,c,gen): return
+    # No usable shared graph: keep the original, independent cumulative build.
     d.clean_dirs(); sources=[]; paths=[]
     backup=Store() if os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('GH_TOKEN') else None
     urls={'de':d.BASE+'germany-latest.osm.pbf','dk':d.BASE+'denmark-latest.osm.pbf',**{k:v['source'] for k,v in plan['nations'].items()}}
@@ -875,9 +937,9 @@ def publish(c,gen):
     plan=configure(c,gen); t=d.tag('all'); r=d.release_by_tag(t)
     if COUNTRY[c]['split'] and len(plan['regions'])!=ADMIN[c][2]: raise RuntimeError('Wrong administrative region count')
     idx=checked_json(t,'routing-index.json'); report=checked_json(t,'validation.json')
-    if set(idx['regions'])!=set(d.REGIONS) or set(report['single_region'])!=set(d.REGIONS) or report['graph_id']!=idx['graph_id']: raise RuntimeError('Incomplete routing validation')
+    check_graph(idx,report,plan)
     parts={p['filename']:p for p in idx['parts']}
-    for p in parts.values(): d.verified_asset(r,p)
+    verify_parts(parts.values())
     d.DIST.mkdir(exist_ok=True)
     assets={}
     for n in ('routing-index.json','validation.json','production-plan.json'):

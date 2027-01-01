@@ -10,6 +10,7 @@ on:
       - Build all Germany offline regions
       - Build European offline countries
       - Prepare European country maps
+      - Build shared European road graph
       - Check all European offline region sources
       - Build Denmark offline package
       - Build Schleswig-Holstein offline package and compatible routing
@@ -52,7 +53,7 @@ jobs:
           workflows = (
               "build-germany.yml", "build-denmark.yml", "build-schleswig-holstein.yml",
               "cleanup-germany.yml", "cleanup-releases.yml", "build-europe.yml",
-              "check-europe-regions.yml",
+              "check-europe-regions.yml", "build-europe-graph.yml",
           )
           MAX_ATTEMPTS = 6
           EUROPE = "build-europe.yml"

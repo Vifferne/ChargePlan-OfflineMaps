@@ -1,0 +1,96 @@
+"""Queue independence and shared graph adoption without network access."""
+import copy
+import datetime as dt
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import build as b
+import shared_graph as s
+
+NOW = dt.datetime(2027, 1, 5, tzinfo=dt.timezone.utc)
+iso = lambda hours: (NOW-dt.timedelta(hours=hours)).isoformat()
+
+
+def asset(name, size=3, digest="a"*64):
+    return dict(id=abs(hash(name)) % 10**6, name=name, size=size, state="uploaded", digest="sha256:"+digest)
+
+
+class SharedGraphTest(unittest.TestCase):
+    def graph(self, tag, hours, names=("routing-index.json", "validation.json")):
+        return dict(tag_name=tag, draft=False, prerelease=False, published_at=iso(hours), assets=[asset(n) for n in names])
+
+    def test_newest_complete_recent_graph(self):
+        rows = [self.graph("graph-eu-1-1", 50), self.graph("graph-eu-2-1", 5), self.graph("graph-eu-3-1", 1, ()),
+                self.graph("graph-eu-4-1-p2", 1)]
+        self.assertEqual(s.find(rows, NOW)["tag_name"], "graph-eu-2-1")
+        self.assertIsNone(s.find([self.graph("graph-eu-1-1", 24*40)], NOW))
+
+    def test_ready_country_first_and_busy_skipped(self):
+        self.assertEqual(b.choose({}, NOW), "at")
+        self.assertEqual(b.choose({}, NOW, ready={"fi"}), "fi")
+        self.assertEqual(b.choose({}, NOW, busy={"at", "it"}), "no")
+        self.assertIsNone(b.choose({}, NOW, busy=set(b.ORDER)))
+
+    def test_resumable_is_fresh_draft_only(self):
+        def row(c, hours, names, draft=True):
+            return dict(tag_name=f"eu-{c}-all-9-1", draft=draft, created_at=iso(hours), assets=[asset(n) for n in names])
+        rows = [row("fi", 2, ["map-preparation-ready.json"]), row("es", 50, ["map-preparation-ready.json"]),
+                row("pt", 2, ["map-preparation-plan.json"]), row("se", 2, [b.PLAN_NAME, "map-search.json"]),
+                row("nl", 2, ["map-preparation-ready.json"], False)]
+        self.assertEqual(b.resumable(rows, NOW), {"fi", "se"})
+
+    def adopt(self, unavailable=None):
+        def part(n, regions):
+            f = f"routing-{n}.tar.zst"
+            return dict(filename=f, bytes=3, sha256="a"*64, regions=regions, graph_id="g", url=b.d.url("graph-eu-7-1", f))
+        index = dict(graph_id="g", shared_graph="graph-eu-7-1", regions=dict(se=["routing-1.tar.zst"], no=["routing-2.tar.zst"]),
+                     parts=[part(1, ["no", "se"]), part(2, ["no"])])
+        report = dict(graph_id="g", single_region=dict(se=[1], no=[1]), unavailable_countries=unavailable or {})
+        source = {**self.graph("graph-eu-7-1", 1), "id": 1}
+        source["assets"] += [asset("routing-1.tar.zst"), asset("routing-2.tar.zst")]
+        draft = dict(id=2, tag_name="eu-se-all-5-1", draft=True, assets=[])
+        written = {}
+
+        def upload(release, path, present):
+            draft["assets"].append(asset(path.name))
+
+        def put(tag, *paths):
+            for p in paths:
+                written[p.name] = json.loads(p.read_text())
+
+        def fetch(cmd, stdout, **_):
+            stdout.write(b"abc")
+        old = b.d.tag
+        with (patch.object(b.d, "releases", lambda: [source]), patch.object(b.d, "now", lambda: NOW),
+              patch.object(b.d, "release_by_tag", lambda t: source if t.startswith("graph") else draft),
+              patch.object(b, "checked_json", lambda t, n: copy.deepcopy(index if "index" in n else report)),
+              patch.object(s.transport, "check_draft_id", lambda r: 2), patch.object(s, "upload", upload),
+              patch.object(b.d, "upload", put), patch.object(s, "progress", lambda *_: None), patch.object(s.subprocess, "run", fetch),
+              patch.object(b.d, "sha", lambda p: "a"*64), patch.object(b.d, "tag", lambda r: "eu-se-all-5-1")):
+            ok = s.adopt(dict(regions=dict(se={})), "se", "5-1")
+            if ok:
+                b.check_graph(written["routing-index.json"], written["validation.json"], dict(regions=dict(se={})))
+                b.verify_parts(written["routing-index.json"]["parts"])
+        return ok, written, draft
+
+    def test_country_gets_only_its_own_parts(self):
+        ok, written, draft = self.adopt()
+        self.assertTrue(ok)
+        self.assertEqual([a["name"] for a in draft["assets"]], ["routing-1.tar.zst"])
+        urls = [p["url"] for p in written["routing-index.json"]["parts"]]
+        self.assertIn("/eu-se-all-5-1/", urls[0])
+        self.assertIn("/graph-eu-7-1/", urls[1])
+
+    def test_failed_country_is_never_adopted(self):
+        self.assertFalse(self.adopt(dict(se=["Invalid route"]))[0])
+
+    def test_coverage_check_is_strict(self):
+        with self.assertRaises(RuntimeError):
+            b.check_graph(dict(graph_id="g", shared_graph="x", regions={"no": []}),
+                          dict(graph_id="g", single_region={"no": []}), dict(regions={"se": {}}))
+
+
+if __name__ == "__main__":
+    unittest.main()

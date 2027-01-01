@@ -12,6 +12,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
     outputs:
       due: ${{ steps.plan.outputs.due }}
       country: ${{ steps.plan.outputs.country }}
@@ -34,6 +35,7 @@ jobs:
           python europe/test_recovery.py
           python europe/test_geofabrik.py
           python europe/test_source_checkpoint.py
+          python europe/test_shared_graph.py
           python - <<'PY'
           import sys, datetime as dt
           sys.path.insert(0,'europe')
@@ -104,6 +106,26 @@ jobs:
         with:
           path: .geofabrik-cache/metadata
           key: geofabrik-v1-metadata-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+  fan_out:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COUNTRY: ${{ needs.prepare.outputs.country }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Start map and search for the next countries in parallel
+        run: python europe/shared_graph.py fan-out
   map_search:
     needs: prepare
     if: needs.prepare.outputs.due == 'true'
