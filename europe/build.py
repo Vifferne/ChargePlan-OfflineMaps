@@ -129,6 +129,8 @@ COUNTRIES = [
     ('ie','ireland-and-northern-ireland','Irland (inkl. Nordirland)','Dublin',[[53.3498,-6.2603],[53.4018,-6.3045]],False),
     ('mt','malta','Malta','Valletta',[[35.8920,14.5058],[35.9099,14.4256]],False),
     ('cy','cyprus','Cypern','Λευκωσία',[[35.1461,33.3410],[34.9229,33.6233]],False),
+    # England, Scotland and Wales. Northern Ireland is part of the Irish package.
+    ('gb','united-kingdom','Storbritannien','London',[[51.5074,-0.1278],[52.2053,0.1218]],True),
 ]
 ORDER = [x[0] for x in COUNTRIES]
 COUNTRY = {c:dict(slug=s,name=n,city=t,route=r,split=b) for c,s,n,t,r,b in COUNTRIES}
@@ -342,7 +344,20 @@ ADMIN = {
     'pt': ('PRT','ADM1',20,'Open Data Commons Open Database License 1.0'),
     'pl': ('POL','ADM1',16,'Open Data Commons Open Database License 1.0'),
     'fr': ('FRA','ADM1',13,'Etalab Open License 2.0'),
+    'gb': ('GBR','ADM1',3,'Open Data Commons Open Database License 1.0'),
 }
+
+# Each nation is its own Geofabrik extract, so no boundary file is needed.
+GB_NATIONS = {
+    'gb-england': ('england','England','London',[[51.5074,-0.1278],[52.2053,0.1218]]),
+    'gb-scotland': ('scotland','Skotland','Edinburgh',[[55.9533,-3.1883],[55.8642,-4.2518]]),
+    'gb-wales': ('wales','Wales','Cardiff',[[51.4816,-3.1791],[51.6214,-3.9436]]),
+}
+GB_LOCAL_TESTS = [
+    ('Carlisle–Glasgow',[[54.8925,-2.9329],[55.8642,-4.2518]]),
+    ('Bristol–Cardiff',[[51.4545,-2.5879],[51.4816,-3.1791]]),
+]
+CHANNEL_TEST = ('Calais–Dover',[[50.9513,1.8587],[51.1279,1.3134]])
 
 # The region registry and all five geometry editions passed the live preflight
 # on 2026-12-30. Do not follow a mutable /api/current pointer: it can change
@@ -482,6 +497,19 @@ def country_regions(c, features):
             sources[rid]=extra_url
             footprints[rid]=mapping(extra_geo)
         national.update(geometry=mapping(full),bounds=list(full.bounds),additional_sources=sources,additional_geometries=footprints)
+    if c=='gb':
+        from shapely.geometry import mapping
+        from shapely.ops import unary_union
+        regions={}
+        for rid,(slug,name,city,route) in GB_NATIONS.items():
+            found=[f for f in features if f['properties'].get('parent')==fid(country) and fid(f).split('/')[-1]==slug and pbf(f)]
+            if len(found)!=1: raise RuntimeError('Missing unique British extract '+slug)
+            regions[rid]={**make(found[0],rid,city,route),'name':name}
+        full=unary_union([shape(r['geometry']).buffer(0) for r in regions.values()])
+        # The same three files serve maps and routes: nothing is downloaded twice.
+        national.update(source=regions['gb-england']['source'],geometry=mapping(full),bounds=list(full.bounds),
+                        additional_sources={rid:r['source'] for rid,r in regions.items() if rid!='gb-england'})
+        return national,regions
     if not cfg['split']: return national,{c:national}
     return official_regions(c,national,features,fid(country))
 
@@ -586,8 +614,13 @@ def prepare():
     if graph_pending(current_time) and restored_plan() is None:
         output(due='false',country='',generation='',matrix='[]')
         print('Waiting for the shared road graph instead of downloading and calculating every country again.'); return
-    if shared_graph.find(rows,current_time):
-        c=choose(done,current_time,requested,resumable(rows,current_time),active_preparations())
+    graph=shared_graph.find(rows,current_time)
+    if graph:
+        # A country added later waits for the next shared calculation. It must never
+        # trigger the old build, which downloads every earlier country again.
+        uncovered=set(ORDER)-shared_graph.covered(graph)
+        if uncovered: print('Waiting for the next shared calculation:',sorted(uncovered),flush=True)
+        c=choose(done,current_time,requested,resumable(rows,current_time)-uncovered,active_preparations()|uncovered)
     else:
         c=choose(done,current_time,requested)
     # A retry keeps its own immutable country; the dynamic order must not change it.

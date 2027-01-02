@@ -43,9 +43,9 @@ jobs:
           now=dt.datetime.now(dt.timezone.utc)
           legacy=['at','it','no','se','fi','es','pt','nl','be','lu','pl','fr']
           expanded=legacy+['cz','sk','hu','si','hr','ro','bg','gr','lt','lv','ee','ie','mt','cy']
-          assert b.ORDER==expanded
+          assert b.ORDER==expanded+['gb']
           eu={'at','be','bg','hr','cy','cz','dk','ee','fi','fr','de','gr','hu','ie','it','lv','lt','lu','mt','nl','pl','pt','ro','sk','si','es','se'}
-          assert set(b.ORDER)|{'dk','de'}==eu|{'no'} and len(b.ORDER)==26
+          assert set(b.ORDER)|{'dk','de'}==eu|{'no','gb'} and len(b.ORDER)==27
           for i,c in enumerate(expanded[len(legacy):],len(legacy)):
               done={k:{'published_at':now.isoformat()} for k in expanded[:i]}
               assert b.choose(done,now)==c

@@ -55,6 +55,11 @@ def find(rows, now):
     return max(fit, key=lambda r: d.date(r["published_at"])) if fit else None
 
 
+def covered(row):
+    """Countries whose every region passed the tests in this graph."""
+    return {country_of(rid) for rid in b.checked_json(row["tag_name"], "validation.json")["single_region"]}
+
+
 # --- Building the shared graph -------------------------------------------
 
 def dated(url):
@@ -139,6 +144,33 @@ def plan():
     print("Shared graph:", len(nations), "countries,", len(regions), "regions, map day", day, flush=True)
 
 
+def extend():
+    """Add new countries to a finished plan: same map day, nothing else downloaded."""
+    gen = os.environ["GITHUB_RUN_ID"] + "-1"
+    p = json.loads(PLAN.read_text())
+    missing = [c for c in b.ORDER if c not in p["nations"]]
+    new = {}
+    if missing:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "index.json"
+            d.download(b.INDEX, path)
+            features = json.loads(path.read_text())["features"]
+        for c in missing:
+            nation, regions = b.country_regions(c, features)
+            p["nations"][c] = nation
+            p["regions"].update(regions)
+            new[c] = nation["source"]
+            new.update(nation.get("additional_sources", {}))
+        for key, url in new.items():
+            url = b.valid_source(url)
+            p["latest"][key] = url
+            p["sources"][key] = re.sub(r"-latest\.osm\.pbf$", "-" + p["day"] + ".osm.pbf", url)
+    p["generation"] = gen
+    d.write(PLAN, p)
+    b.output(due="true", matrix=json.dumps(sorted(new), separators=(",", ":")), generation=gen)
+    print("Extended plan:", len(p["nations"]), "countries, map day", p["day"], "new downloads:", sorted(new), flush=True)
+
+
 def road_filter(source, target, stamp):
     d.run("osmium", "tags-filter", source, *ROAD_FILTER, "--output-header=osmosis_replication_timestamp=" + stamp,
           "-o", target)
@@ -184,6 +216,13 @@ def validate(tiles, groups, p, polys):
     tests += [((x, y), (name, points)) for x, y, name, points in b.CROSS if x in have and y in have]
     if "at" in have:
         tests += [(("at",), t) for t in b.AT_LOCAL_TESTS + (b.AT_CROSS_TESTS if p["base"] else [])]
+    if "gb" in have:
+        tests += [(("gb",), t) for t in b.GB_LOCAL_TESTS]
+        if "fr" in have:  # A ferry or tunnel timetable must not exclude a country.
+            try:
+                combined += b.named_route_test(tiles, [b.CHANNEL_TEST])
+            except Exception as err:
+                print("CHANNEL CROSSING NOT AVAILABLE", str(err)[:600], flush=True)
     for countries, test in tests:
         combined += attempt(countries, lambda: b.named_route_test(tiles, [test])) or []
     for rid, cfg in d.REGIONS.items():
@@ -451,8 +490,7 @@ def adopt(plan, c, gen):
     report = b.checked_json(tag, "validation.json")
     wanted = set(plan["regions"])
     if c in report["unavailable_countries"] or not wanted <= set(index["regions"]) or not wanted <= set(report["single_region"]):
-        print("Shared graph does not cover", c, report["unavailable_countries"].get(c), flush=True)
-        return False
+        raise RuntimeError(f"Shared graph does not cover {c}: {report['unavailable_countries'].get(c)}")
     mine = [p for p in index["parts"] if wanted & set(p["regions"])]
     b.verify_parts(mine)
     target = d.tag("all")
@@ -504,7 +542,10 @@ def fan_out():
     rows, now = d.releases(), d.now()
     done, ready, busy = b.completed(rows), b.resumable(rows, now), b.active_preparations()
     current = os.environ.get("COUNTRY", "")
-    room = (6 if find(rows, now) else 2) - len(busy)
+    graph = find(rows, now)
+    room = (6 if graph else 2) - len(busy)
+    if graph:
+        busy |= set(b.ORDER) - covered(graph)  # Their files are fetched by the shared calculation first.
     for c in b.ORDER:
         if room <= 0:
             break
@@ -516,10 +557,10 @@ def fan_out():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("plan", "source", "check-stages", "build", "publish", "fan-out"))
+    parser.add_argument("mode", choices=("plan", "extend", "source", "check-stages", "build", "publish", "fan-out"))
     parser.add_argument("key", nargs="?")
     a = parser.parse_args()
     if a.mode == "source":
         source(a.key)
     else:
-        {"plan": plan, "check-stages": check_stages, "build": build, "publish": publish, "fan-out": fan_out}[a.mode]()
+        {"plan": plan, "extend": extend, "check-stages": check_stages, "build": build, "publish": publish, "fan-out": fan_out}[a.mode]()

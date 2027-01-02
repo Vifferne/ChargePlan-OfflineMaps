@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import build as b
+import importlib.util
 import shared_graph as s
 
 NOW = dt.datetime(2027, 1, 5, tzinfo=dt.timezone.utc)
@@ -84,7 +85,41 @@ class SharedGraphTest(unittest.TestCase):
         self.assertIn("/graph-eu-7-1/", urls[1])
 
     def test_failed_country_is_never_adopted(self):
-        self.assertFalse(self.adopt(dict(se=["Invalid route"]))[0])
+        with self.assertRaisesRegex(RuntimeError, "does not cover se"):
+            self.adopt(dict(se=["Invalid route"]))
+
+    def british(self):
+        def feature(fid, parent, box):
+            x0, y0, x1, y1 = box
+            path = "europe/" + ("united-kingdom/" if parent == "united-kingdom" else "") + fid
+            return dict(type="Feature", properties=dict(id=fid, parent=parent, name=fid, urls=dict(pbf=f"https://download.geofabrik.de/{path}-latest.osm.pbf")),
+                        geometry=dict(type="Polygon", coordinates=[[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]))
+        return [feature("united-kingdom", "europe", (-9, 49, 2, 61)), feature("england", "united-kingdom", (-6, 49, 2, 55.5)),
+                feature("scotland", "united-kingdom", (-9, 55, 0, 61)), feature("wales", "united-kingdom", (-5.5, 51, -2.7, 53.5)),
+                feature("falklands", "united-kingdom", (-62, -53, -57, -50))]
+
+    @unittest.skipUnless(importlib.util.find_spec("shapely"), "shapely is installed in the region check")
+    def test_great_britain_has_three_regions_and_three_downloads(self):
+        nation, regions = b.country_regions("gb", self.british())
+        self.assertEqual(sorted(regions), ["gb-england", "gb-scotland", "gb-wales"])
+        self.assertEqual({nation["source"], *nation["additional_sources"].values()}, {r["source"] for r in regions.values()})
+        self.assertEqual([g["regions"] for g in b.region_batches(regions)], [["gb-england"], ["gb-scotland"], ["gb-wales"]])
+        self.assertEqual({s.country_of(r) for r in regions}, {"gb"})
+
+    @unittest.skipUnless(importlib.util.find_spec("shapely"), "shapely is installed in the region check")
+    def test_extended_plan_keeps_day_and_downloads_only_new(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "plan.json"
+            others = [c for c in b.ORDER if c != "gb"]
+            path.write_text(json.dumps(dict(generation="1-1", day="261231", nations={c: {} for c in others}, regions={}, sources={"fr": "x"}, latest={})))
+            out = {}
+            with (patch.object(s, "PLAN", path), patch.object(b.d, "download", lambda u, p: p.write_text(json.dumps(dict(features=self.british())))),
+                  patch.object(b, "output", lambda **k: out.update(k)), patch.dict("os.environ", GITHUB_RUN_ID="9")):
+                s.extend()
+            plan = json.loads(path.read_text())
+        self.assertEqual(json.loads(out["matrix"]), ["gb", "gb-scotland", "gb-wales"])
+        self.assertEqual((plan["generation"], plan["day"], plan["sources"]["fr"]), ("9-1", "261231", "x"))
+        self.assertTrue(plan["sources"]["gb"].endswith("/england-261231.osm.pbf"))
 
     def test_new_draft_follows_current_main(self):
         calls = []

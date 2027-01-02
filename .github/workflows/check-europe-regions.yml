@@ -35,6 +35,7 @@ jobs:
           python -m pip install --only-binary=:all: shapely==2.1.2
           python -m py_compile europe/build.py germany/build_de.py
           python europe/test_geofabrik.py
+          python europe/test_shared_graph.py
           python europe/build.py preflight
 
       - name: Preserve verified Geofabrik backup even if production fails
