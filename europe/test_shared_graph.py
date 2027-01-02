@@ -88,6 +88,30 @@ class SharedGraphTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "does not cover se"):
             self.adopt(dict(se=["Invalid route"]))
 
+    def test_borders_are_planned_and_never_fetched_during_calculation(self):
+        calls = []
+        def download(url, target):
+            calls.append(url)
+            if len(calls) == 3:
+                raise RuntimeError("refused")
+            Path(target).write_text("x\n1\n 1 1\n 2 1\n 2 2\nEND\nEND\n")
+        with tempfile.TemporaryDirectory() as td, patch.object(s, "PLAN", Path(td) / "plan.json"), patch.object(s.time, "sleep", lambda _: None):
+            with patch.object(b.d, "download", download):
+                s.polygons()
+                self.assertEqual(len(calls), len(b.GERMAN_REGIONS) + 1)
+                s.polygons()
+                self.assertEqual(len(calls), len(b.GERMAN_REGIONS) + 1)
+            def copied(k):
+                target = Path(td) / "copy"
+                b.d.download("https://download.geofabrik.de/never", target)
+                return target.read_text()
+            with patch.object(b.d, "get_polygon", copied):
+                self.assertIn("END", s.planned_polygon("dk"))
+        source = Path(s.__file__).read_text()
+        calculation = source[source.index("\ndef build():"):source.index("\ndef upload(")]
+        for forbidden in ("d.download(", "get_polygon(", "geofabrik.", "country_regions("):
+            self.assertNotIn(forbidden, calculation)
+
     def british(self):
         def feature(fid, parent, box):
             x0, y0, x1, y1 = box
@@ -111,7 +135,7 @@ class SharedGraphTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "plan.json"
             others = [c for c in b.ORDER if c != "gb"]
-            path.write_text(json.dumps(dict(generation="1-1", day="261231", nations={c: {} for c in others}, regions={}, sources={"fr": "x"}, latest={})))
+            path.write_text(json.dumps(dict(generation="1-1", base=False, day="261231", nations={c: {} for c in others}, regions={}, sources={"fr": "x"}, latest={})))
             out = {}
             with (patch.object(s, "PLAN", path), patch.object(b.d, "download", lambda u, p: p.write_text(json.dumps(dict(features=self.british())))),
                   patch.object(b, "output", lambda **k: out.update(k)), patch.dict("os.environ", GITHUB_RUN_ID="9")):

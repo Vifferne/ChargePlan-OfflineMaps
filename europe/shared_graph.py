@@ -82,6 +82,46 @@ def dated(url):
     raise RuntimeError("Source date unavailable: " + url) from last
 
 
+def polygons():
+    """Every border file is fetched in the plan, minutes before the long work.
+
+    The calculation itself must never need the network: a single refusal there
+    once threw away three hours of finished routes.
+    """
+    folder = PLAN.parent / "polygons"
+    folder.mkdir(parents=True, exist_ok=True)
+    left = [k for k in b.GERMAN_REGIONS if not (folder / (k + ".poly")).exists()]
+    for pause in (0, 120, 300, 600):
+        if not left:
+            break
+        time.sleep(pause)
+        failed = []
+        for k in left:
+            target = folder / (k + ".poly")
+            part = folder / (k + ".new")
+            try:
+                d.download(d.BASE + ("denmark.poly" if k == "dk" else "germany/" + b.GERMAN_REGIONS[k]["slug"] + ".poly"), part)
+                if "END" not in part.read_text():
+                    raise RuntimeError("Incomplete border file")
+                part.replace(target)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+                part.unlink(missing_ok=True)
+                failed.append(k)
+                print("Border file not available yet:", k, str(err)[:200], flush=True)
+        left = failed
+    if left:
+        raise RuntimeError("Border files unavailable: " + ", ".join(left))
+
+
+def planned_polygon(k):
+    original = d.download
+    try:
+        d.download = lambda _, target: shutil.copyfile(PLAN.parent / "polygons" / (k + ".poly"), target)
+        return d.get_polygon(k)
+    finally:
+        d.download = original
+
+
 def stored_day(urls):
     """A month in progress keeps its day, so nothing is downloaded twice."""
     if not os.environ.get("MONTHLY_SOURCE"):
@@ -140,6 +180,8 @@ def plan():
     PLAN.parent.mkdir(parents=True, exist_ok=True)
     d.write(PLAN, dict(schema_version=1, generation=gen, day=day, base=not only, nations=nations,
                        regions=regions, sources=sources, latest=urls))
+    if not only:
+        polygons()
     b.output(due="true", matrix=json.dumps(sorted(sources), separators=(",", ":")), generation=gen)
     print("Shared graph:", len(nations), "countries,", len(regions), "regions, map day", day, flush=True)
 
@@ -167,6 +209,8 @@ def extend():
             p["sources"][key] = re.sub(r"-latest\.osm\.pbf$", "-" + p["day"] + ".osm.pbf", url)
     p["generation"] = gen
     d.write(PLAN, p)
+    if p["base"]:
+        polygons()
     b.output(due="true", matrix=json.dumps(sorted(new), separators=(",", ":")), generation=gen)
     print("Extended plan:", len(p["nations"]), "countries, map day", p["day"], "new downloads:", sorted(new), flush=True)
 
@@ -364,6 +408,8 @@ def build():
     gen = p["generation"]
     d.REGIONS = {**(b.GERMAN_REGIONS if p["base"] else {}), **p["regions"]}
     d.clean_dirs()
+    polys = {k: planned_polygon(k) for k in b.GERMAN_REGIONS} if p["base"] else {}
+    polys.update({k: shape(v["geometry"]).buffer(0) for k, v in p["regions"].items()})
     records, paths = [], []
     for key in p["sources"]:
         path = SOURCES / (key + ".osm.pbf")
@@ -385,8 +431,6 @@ def build():
     tiles = d.WORK / "tiles"
     graph_tiles(merged, tiles, d.WORK, staged=True)
     merged.unlink(missing_ok=True)
-    polys = {k: d.get_polygon(k) for k in b.GERMAN_REGIONS} if p["base"] else {}
-    polys.update({k: shape(v["geometry"]).buffer(0) for k, v in p["regions"].items()})
     groups, hashes, membership, graph = d.assign_tiles(tiles, polys)
     report = dict(graph_id=graph, **validate(tiles, groups, p, polys))
     shutil.rmtree(PACK, ignore_errors=True)
