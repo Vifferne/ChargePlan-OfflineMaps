@@ -311,6 +311,10 @@ jobs:
           PY
       - name: Verify all components and publish aggregate last
         run: python europe/build.py publish "$COUNTRY" "$GENERATION"
+      - name: Update the app's map list immediately
+        # Scheduled runs can be late or skipped; a list failure must not stop the queue.
+        continue-on-error: true
+        run: gh workflow run catalog-index.yml --repo "$GITHUB_REPOSITORY" --ref main
       - name: Automatically advance ordered country queue
         run: gh workflow run build-europe.yml --repo "$GITHUB_REPOSITORY" --ref main
 
