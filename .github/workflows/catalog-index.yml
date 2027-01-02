@@ -2,7 +2,9 @@ name: Publish map list
 # One small file with every published map, so the app does not use the GitHub API.
 on:
   schedule:
-    - cron: '23 4 * * *'  # Daily, if no new map has been published first.
+    # Country runs start each other with GITHUB_TOKEN, which does not trigger workflow_run.
+    # So look for new maps every half hour; publish only on a change, or about once a day.
+    - cron: '8,38 * * * *'
   workflow_run:
     workflows:
       - Build all Germany offline regions

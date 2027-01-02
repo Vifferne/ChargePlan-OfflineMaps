@@ -8,7 +8,7 @@ Denmark has its own independent calendar-month production (Europe/Copenhagen), c
 
 ## Map list
 
-`catalog-index.yml` collects every published map in `index.json.gz` on the pre-release `kortliste` when a country has been produced, or once a day. The app reads that single file instead of the rate-limited GitHub API. It never changes maps or other releases.
+`catalog-index.yml` collects every published map in `index.json.gz` on the pre-release `kortliste` within about half an hour after a country has been published, or once a day. The app reads that single file instead of the rate-limited GitHub API. It never changes maps or other releases.
 
 ## Shared road graph
 
